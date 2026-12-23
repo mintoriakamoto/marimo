@@ -1,7 +1,9 @@
 /* Copyright 2026 Marimo. All rights reserved. */
 
+import { MockExecutions } from "@/__mocks__/executions";
+import { Time } from "@/utils/time";
 import type * as Protocol from "@marimo-team/client/protocol";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi, onTestFinished } from "vitest";
 import { cell, CONFIG } from "@/core/notebook/document/__tests__/fixtures";
 import type { Execution, Executions, Results } from "@/core/notebook/replica";
 import {
@@ -162,6 +164,7 @@ describe("cellExecutionView", () => {
       blocked: false,
       shownBlock: null,
       outcome: null,
+      cancellationLabel: null,
       startedAt: null,
       duration: null,
       live: true,
@@ -192,6 +195,7 @@ describe("cellExecutionView", () => {
       blocked: false,
       shownBlock: null,
       outcome: null,
+      cancellationLabel: null,
       startedAt: Date.parse(T2),
       duration: null,
       live: true,
@@ -246,6 +250,7 @@ describe("cellExecutionView", () => {
       blocked: false,
       shownBlock: null,
       outcome: "succeeded",
+      cancellationLabel: null,
       startedAt: Date.parse(T0),
       duration: 1500,
       live: true,
@@ -272,6 +277,31 @@ describe("cellExecutionView", () => {
     };
     expect(ended(skipped).outcome).toBe("skipped");
     expect(ended({ kind: "cancelled" }).outcome).toBe("cancelled");
+  });
+
+  it("keeps the previous cell result when a run is cancelled before planning", () => {
+    const state = inputs({
+      runs: [
+        {
+          ...run(["c1", "c2"], "queued", "run-2"),
+          state: {
+            status: "completed",
+            started_at: null,
+            completed_at: T1,
+            outcome: { kind: "cancelled" },
+          },
+        },
+      ],
+      results: new Map([[C1, execution({ id: "previous" })]]),
+    });
+    expect(cellExecutionView(state, C1)).toMatchObject({
+      outcome: "succeeded",
+      cancellationLabel: null,
+    });
+    expect(cellExecutionView(state, C2)).toMatchObject({
+      outcome: null,
+      cancellationLabel: null,
+    });
   });
 
   it("reads as queued from a request the stream has not shown a run for", () => {
@@ -338,6 +368,38 @@ describe("cellExecutionView", () => {
 
     const over = inputs({ runs: [run(["c1"], "completed")] });
     expect(cellExecutionView(over, C1).status).toBe("idle");
+  });
+
+  it("indexes a requested cell list once across cell reads and run snapshots", () => {
+    const cellIds = [C1, C2];
+    const iterate = vi.spyOn(cellIds, Symbol.iterator);
+    onTestFinished(() => iterate.mockRestore());
+    const queued: Protocol.RunOutput = {
+      ...run([], "queued"),
+      origin: { kind: "cells", cell_ids: cellIds },
+    };
+    const running: Protocol.RunOutput = {
+      ...queued,
+      origin: { ...queued.origin },
+      state: { status: "running", started_at: T0 },
+    };
+
+    const before = inputs({ runs: [queued] });
+    const after = inputs({ runs: [running] });
+    expect(cellExecutionView(before, C1).status).toBe("queued");
+    expect(cellExecutionView(before, C2).status).toBe("queued");
+    expect(cellExecutionView(after, C2).status).toBe("queued");
+    expect(cellExecutionView(after, cellId("c3")).status).toBe("idle");
+    expect(iterate).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses each snapshot's requested list when run IDs match", () => {
+    const first = inputs({ runs: [run(["c1"], "queued")] });
+    const second = inputs({ runs: [run(["c2"], "queued")] });
+    expect(cellExecutionView(first, C1).status).toBe("queued");
+    expect(cellExecutionView(second, C1).status).toBe("idle");
+    expect(cellExecutionView(second, C2).status).toBe("queued");
+    expect(cellExecutionView(first, C2).status).toBe("idle");
   });
 
   it("does not read as queued a named cell a run cannot reach", () => {
@@ -414,4 +476,33 @@ describe("notebook-level views", () => {
     expect(onlyScratchRunning(scratch.executions)).toBe(true);
     expect(queuedOrRunningCount(scratch)).toBe(1);
   });
+});
+
+it("parses timestamps once per immutable execution record", () => {
+  const record = MockExecutions.completed(C1);
+  const inputs = MockExecutions.inputs([record]);
+  const parse = vi.spyOn(Time, "parse");
+  onTestFinished(() => {
+    parse.mockRestore();
+  });
+  expect(cellExecutionView(inputs, C1).duration).toBe(1500);
+  expect(parse).toHaveBeenCalledTimes(2);
+  for (let i = 0; i < 100; i++) {
+    cellExecutionView(inputs, C1);
+  }
+  expect(parse).toHaveBeenCalledTimes(2);
+  const updated = {
+    ...record,
+    state: {
+      status: "completed" as const,
+      started_at: "2026-10-01T09:20:11Z",
+      completed_at: "2026-10-01T09:20:14Z",
+      depends_on: {},
+      outcome: { kind: "succeeded" as const },
+    },
+  };
+  expect(cellExecutionView(MockExecutions.inputs([updated]), C1).duration).toBe(
+    3000,
+  );
+  expect(parse).toHaveBeenCalledTimes(4);
 });

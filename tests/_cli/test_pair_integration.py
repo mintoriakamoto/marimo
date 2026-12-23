@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -214,13 +215,22 @@ def test_interrupt_disconnects_and_kernel_recovers(
     server: PairTestServer,
 ) -> None:
     process = subprocess.Popen(
-        _command(server, "-c", "import time; time.sleep(30)"),
+        _command(
+            server,
+            "--stream",
+            "-c",
+            'import time; print("started", flush=True); time.sleep(30)',
+        ),
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
     try:
-        server.wait_for_kernel("running")
+        assert process.stdout is not None
+        assert select.select([process.stdout], [], [], 10)[0], (
+            "Timed out waiting for the scratchpad to start"
+        )
+        assert process.stdout.readline() == "started\n"
         process.send_signal(signal.SIGINT)
         stdout, stderr = process.communicate(timeout=10)
     finally:
@@ -462,7 +472,6 @@ def test_notebook_id_targets_the_replacement_kernel(
         request = urllib.request.Request(
             f"{host.url}/notebooks/{running.notebook_id}/runtime/restart",
             method="POST",
-            data=b"{}",
             headers={
                 "Authorization": f"Bearer {host.token}",
                 "Idempotency-Key": "pair-restart-test",

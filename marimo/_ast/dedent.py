@@ -35,6 +35,14 @@ def split_source_lines(text: str, keepends: bool = False) -> list[str]:
     return lines
 
 
+def split_physical_lines(text: str, *, keepends: bool = False) -> list[str]:
+    """Split Python source without adding an empty line after a final newline."""
+    lines = split_source_lines(text, keepends=keepends)
+    if lines[-1] == "":
+        lines.pop()
+    return lines
+
+
 def _get_protected_lines(
     code: str, tokens: list[tokenize.TokenInfo]
 ) -> list[bool]:
@@ -134,9 +142,11 @@ def smart_dedent(code: str) -> str:
         tokens = list(tokenize.generate_tokens(io.StringIO(code).readline))
     except (TokenError, SyntaxError):
         return textwrap.dedent(code)
+    return _dedent_unprotected(code, _get_protected_lines(code, tokens))
 
+
+def _dedent_unprotected(code: str, protected: list[bool]) -> str:
     lines = split_source_lines(code, keepends=True)
-    protected = _get_protected_lines(code, tokens)
 
     min_indent: float = float("inf")
     for i, line in enumerate(lines):
@@ -166,19 +176,33 @@ def fixed_dedent(text: str) -> str:
     """
     lines = split_source_lines(text)
 
-    try:
-        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
-    except (TokenError, SyntaxError):
-        tokens = []
-
-    protected = _get_protected_lines(text, tokens)
-
     # Mirror str.splitlines(): a final line terminator yields a trailing ""
     # that we drop, so the result carries no spurious trailing newline. (The
     # trailing line is never inside a string, so `protected` stays aligned.)
     n = len(lines)
     if n > 1 and lines[-1] == "":
         n -= 1
+
+    # Already flush left (the first line with content is never inside a
+    # string), so nothing shifts and there is nothing to tokenize for.
+    # Whitespace-only lines still take the slow path: `textwrap.dedent`
+    # normalizes them when the text does not tokenize.
+    first = next((line for line in lines[:n] if line.strip()), None)
+    if (
+        first is not None
+        and not first[0].isspace()
+        and not any(line and not line.strip() for line in lines[:n])
+    ):
+        return "\n".join(lines[:n])
+
+    tokenized = True
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    except (TokenError, SyntaxError):
+        tokens = []
+        tokenized = False
+
+    protected = _get_protected_lines(text, tokens)
 
     indent = None
     for i in range(n):
@@ -193,9 +217,36 @@ def fixed_dedent(text: str) -> str:
         # dedent, matching textwrap's normalization of whitespace-only lines.
         return textwrap.dedent(text)
 
-    def refill(i: int, ln: str) -> str:
-        if protected[i] or ln.startswith(indent):
-            return ln
-        return indent + ln
+    only_blank_padded = True
+    refilled: list[str] = []
+    for i in range(n):
+        line = lines[i]
+        if protected[i] or line.startswith(indent):
+            refilled.append(line)
+        else:
+            only_blank_padded = only_blank_padded and not line.strip()
+            refilled.append(indent + line)
+    code = "\n".join(refilled)
 
-    return smart_dedent("\n".join(refill(i, lines[i]) for i in range(n)))
+    # Padding blank lines moves no token to another row, so the rows found
+    # above still hold. A lone "\r" is a line break here but not to the
+    # tokenizer, so rows only agree once it has been normalized away.
+    if tokenized and only_blank_padded and "\r" not in text:
+        return _dedent_unprotected(code, protected[:n])
+    return smart_dedent(code)
+
+
+def dedent_cell_code(text: str, indent: str) -> str:
+    """Dedent by `indent`, the code's indentation, not by a leading comment."""
+    lines = text.split("\n")
+    lead = next(
+        (
+            i
+            for i, line in enumerate(lines)
+            if line.strip() and not line.lstrip().startswith("#")
+        ),
+        len(lines),
+    )
+    comments = [line.removeprefix(indent) for line in lines[:lead]]
+    body = fixed_dedent("\n".join(lines[lead:]))
+    return "\n".join([*comments, body] if body else comments)

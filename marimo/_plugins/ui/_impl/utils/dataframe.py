@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, TypeVar, Union
+from typing import TYPE_CHECKING, Any, TypeVar
 
-from narwhals.typing import IntoDataFrame, IntoLazyFrame
+from narwhals.stable.v2.typing import IntoDataFrame, IntoLazyFrame
 
 from marimo import _loggers
 from marimo._output.data import data as mo_data
@@ -70,32 +70,34 @@ Numeric = int | float
 ListOrTuple = list[T] | tuple[T, ...]
 
 
-# Use Union[] instead of X | Y — see altair_transformer.py for rationale.
-TableData = Union[
-    list[JSONType],
-    ListOrTuple[Union[str, int, float, bool, MIME, None]],
-    ListOrTuple[dict[str, JSONType]],
-    list[dict[str, Any]],
-    dict[str, list[Any]],
-    dict[str, ListOrTuple[JSONType]],
-    IntoDataFrame,
-    IntoLazyFrame,
-]
+TableData = (
+    list[JSONType]
+    | ListOrTuple[str | int | float | bool | MIME | None]
+    | ListOrTuple[dict[str, JSONType]]
+    | list[dict[str, Any]]
+    | dict[str, list[Any]]
+    | dict[str, ListOrTuple[JSONType]]
+    | IntoDataFrame
+    | IntoLazyFrame
+)
 
 
 @dataclass(frozen=True)
 class DelimitedOptions:
     """Output options shared by delimited-text formats (CSV, TSV).
 
-    Attributes:
-        encoding: Text encoding for the output bytes. Falls back to the
-            runtime config value (or "utf-8") when None.
-        separator: Field separator. Ignored by formats that pin their own
-            separator (e.g. TSV always uses a tab).
+    Args:
+        encoding (str, optional): Text encoding for the output bytes. Falls
+            back to the runtime config value (or "utf-8") when None.
+        separator (str, optional): Field separator. Formats such as TSV
+            use a fixed separator.
+        decimal_comma (bool, optional): Use a comma as the decimal separator
+            for floats. Decimal support depends on the dataframe library.
     """
 
     encoding: str | None = None
     separator: str | None = None
+    decimal_comma: bool = False
 
 
 @dataclass(frozen=True)
@@ -135,7 +137,11 @@ def _serialize_delimited(
             if separator_override is not None
             else options.delimited.separator
         )
-        return manager.to_csv(encoding=encoding, separator=separator)
+        return manager.to_csv(
+            encoding=encoding,
+            separator=separator,
+            decimal_comma=options.delimited.decimal_comma,
+        )
 
     return serialize
 

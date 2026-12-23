@@ -93,6 +93,88 @@ def test_sql_with_variable() -> None:
     assert visitor.get_sqls() == []
 
 
+def test_raw_sql_f_string_preserves_unicode() -> None:
+    source_code = (
+        "mo.sql(f\"\"\"SELECT 'café' as name, '🎉' as celebration, "
+        '\'日本語\' as lang FROM {table}""")'
+    )
+    tree = ast.parse(source_code)
+    visitor = SQLVisitor(raw=True)
+    visitor.visit(tree)
+    assert visitor.get_sqls() == [
+        "SELECT 'café' as name, '🎉' as celebration, '日本語' as lang FROM {table}"
+    ]
+
+
+def test_raw_sql_f_string_preserves_backslashes() -> None:
+    source_code = r"""mo.sql(rf"SELECT * FROM 'C:\Users\test\data.csv' WHERE id = {id}")"""
+    tree = ast.parse(source_code)
+    visitor = SQLVisitor(raw=True)
+    visitor.visit(tree)
+    assert visitor.get_sqls() == [
+        r"SELECT * FROM 'C:\\Users\\test\\data.csv' WHERE id = {id}"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source_code", "expected"),
+    [
+        (
+            """mo.sql(f"'value' AND {col}")""",
+            "'value' AND {col}",
+        ),
+        (
+            """mo.sql(f'"value" AND {col}')""",
+            '"value" AND {col}',
+        ),
+        (
+            """mo.sql(f"{col} AND 'value'")""",
+            "{col} AND 'value'",
+        ),
+        (
+            """mo.sql(f'{col} AND "value"')""",
+            '{col} AND "value"',
+        ),
+        (
+            """mo.sql(f"SELECT '{{foo}}', {col!r}, {val:.2f}, {x:{width}}")""",
+            "SELECT '{{foo}}', {col!r}, {val:.2f}, {x:{width}}",
+        ),
+        (
+            """mo.sql(f"{ {'a': 1} }")""",
+            "{ {'a': 1}}",
+        ),
+        (
+            'mo.sql(f"")',
+            "",
+        ),
+    ],
+)
+def test_raw_sql_f_string_quotes_and_expressions(
+    source_code: str, expected: str
+) -> None:
+    tree = ast.parse(source_code)
+    visitor = SQLVisitor(raw=True)
+    visitor.visit(tree)
+    assert visitor.get_sqls() == [expected]
+
+
+def test_raw_sql_f_string_dedents_multiline() -> None:
+    source_code = (
+        "mo.sql(\n"
+        '    f"""\n'
+        "    SELECT * FROM cars\n"
+        "    WHERE origin = '{origin}'\n"
+        '    """\n'
+        ")\n"
+    )
+    tree = ast.parse(source_code)
+    visitor = SQLVisitor(raw=True)
+    visitor.visit(tree)
+    assert visitor.get_sqls() == [
+        "\nSELECT * FROM cars\nWHERE origin = '{origin}'\n"
+    ]
+
+
 @pytest.mark.skipif(not HAS_DUCKDB, reason="Missing DuckDB")
 class TestFindSQLDefs:
     @staticmethod
@@ -233,7 +315,7 @@ class TestFindSQLDefs:
                     table="представление", catalog="каталог", schema="схема"
                 )
             ],
-            schemas=["схема"],
+            schemas=["каталог.схема"],
             reffed_catalogs=["каталог", "каталог", "каталог"],
             reffed_schemas=["схема", "схема"],
         )
@@ -246,6 +328,16 @@ class TestFindSQLDefs:
         assert find_sql_defs(sql) == SQLDefs(
             catalogs=["каталог🚀" if alias else "данные数据库"]
         )
+
+    @staticmethod
+    def test_use_applies_to_subsequent_definitions() -> None:
+        defs = find_sql_defs(
+            'CREATE TABLE s.a (i INT); USE "My.DB"; CREATE VIEW s.b AS SELECT 1'
+        )
+        assert defs.tables == [SQLRef(table="a", schema="s")]
+        assert defs.views == [
+            SQLRef(table="b", schema="s", default_catalog="my.db")
+        ]
 
     @staticmethod
     def test_find_sql_defs_temporary() -> None:
@@ -517,7 +609,7 @@ class TestFindSQLDefs:
         CREATE SCHEMA my_catalog.my_schema;
         """
         assert find_sql_defs(sql) == SQLDefs(
-            schemas=["my_schema"],
+            schemas=["my_catalog.my_schema"],
             reffed_catalogs=["my_catalog"],
         )
 

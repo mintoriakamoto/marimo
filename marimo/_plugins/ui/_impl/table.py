@@ -10,14 +10,13 @@ from typing import (
     Final,
     Literal,
     TypedDict,
-    Union,
     cast,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
 
-from narwhals.typing import IntoDataFrame
+from narwhals.stable.v2.typing import IntoDataFrame
 
 import marimo._output.data.data as mo_data
 from marimo import _loggers
@@ -92,7 +91,7 @@ from marimo._utils.narwhals_utils import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from narwhals.typing import IntoLazyFrame
+    from narwhals.stable.v2.typing import IntoLazyFrame
 
 LOGGER = _loggers.marimo_logger()
 
@@ -113,12 +112,15 @@ class DownloadAsOptions:
     Args:
         separator (str, optional): Field separator for CSV output.
         encoding (str, optional): Text encoding for CSV and TSV output.
+        decimal_comma (bool, optional): Use a comma as the decimal separator
+            for floats. Decimal support depends on the dataframe library.
         ensure_ascii (bool, optional): Whether JSON output escapes
             non-ASCII characters.
     """
 
     separator: str | None = None
     encoding: str | None = None
+    decimal_comma: bool | None = None
     ensure_ascii: bool | None = None
 
     def resolve(self, defaults: DownloadOptions) -> DownloadOptions:
@@ -127,6 +129,11 @@ class DownloadAsOptions:
             delimited=DelimitedOptions(
                 encoding=self.encoding or defaults.delimited.encoding,
                 separator=self.separator or defaults.delimited.separator,
+                decimal_comma=(
+                    defaults.delimited.decimal_comma
+                    if self.decimal_comma is None
+                    else self.decimal_comma
+                ),
             ),
             json=JsonOptions(
                 ensure_ascii=(
@@ -408,13 +415,11 @@ def _filter_valid_columns(
     )
 
 
-# Use Union[] instead of X | Y in class base — see altair_transformer.py
-# for rationale.
 @mddoc
 class table(
     UIElement[
-        Union[list[str], list[int], list[dict[str, Any]]],
-        Union[list[JSONType], IntoDataFrame, list[TableCell]],
+        list[str] | list[int] | list[dict[str, Any]],
+        list[JSONType] | IntoDataFrame | list[TableCell],
     ]
 ):
     """A table component with selectable rows.
@@ -1365,8 +1370,6 @@ class table(
                     continue
 
                 try:
-                    # get_bin_values is marked unstable
-                    # https://narwhals-dev.github.io/narwhals/api-reference/series/#narwhals.series.Series.hist
                     bins = data.get_bin_values(column, DEFAULT_BIN_SIZE)
                     bin_values[column] = bins
                     if len(bins) > 0:

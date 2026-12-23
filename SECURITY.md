@@ -6,6 +6,12 @@ marimo is committed to providing a secure environment for notebook development a
 
 We provide security patches for the latest stable release only. We encourage all users to stay on the latest version.
 
+## Opening notebooks and projects
+
+Only open projects you trust. marimo may load [project configuration](https://docs.marimo.io/security/#project-files) and use files included in the project.
+
+When reporting a vulnerability, please provide a reproduction with just the notebook in an otherwise clean directory.
+
 ## Reporting a Vulnerability
 
 To report a security vulnerability, [please draft an advisory through
@@ -26,6 +32,10 @@ Please include:
 We will keep you informed throughout the process and credit you in the advisory unless you prefer to remain anonymous.
 
 ### What Warrants a Security Advisory
+
+Running notebook code gives it the permissions of the process running it. App operators are responsible for the code they deploy, the inputs it accepts, and the privileges they grant it.
+
+We welcome reports that show how marimo lets someone exceed those permissions. Examples include a visitor reaching editor-only functionality, one viewer reading another viewer's data, or a chart executing attacker-supplied JavaScript when marimo presents the input as text.
 
 We issue CVEs and security advisories when:
 
@@ -76,5 +86,12 @@ We would like to acknowledge and thank the following individuals for their respo
  - @Wang-Haimin
  - @Grg0rry
  - @tomasilluminati
+ - @Honeymalik007
+ - @fullymiddleaged
+ - @ghostbyt3
+ - @FORIMOC
+ - @lalalala5678
+ - @immanuwell
+ - + HackerOne contributors
 
 Your contributions help keep marimo safe for the entire community. We encourage security researchers to report issues and welcome your help in making marimo more secure.

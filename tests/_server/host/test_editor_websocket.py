@@ -35,7 +35,8 @@ from marimo._session.state.serialize import (
 from marimo._types.ids import CellId_t, ConsumerId, SessionId
 from marimo._utils.code import hash_code
 from marimo._version import __version__
-from tests._server.api.endpoints.ws_helpers import headers
+from tests._server.api.endpoints.ws_helpers import headers, is_completed_run
+from tests._server.conftest import join_kernel_thread_tasks
 from tests._server.host.drive import socket_snapshot
 from tests._server.mocks import get_session_manager, run_cells
 
@@ -67,6 +68,9 @@ def editor_host(client: TestClient) -> Iterator[SessionBridge]:
             yield bridge
         finally:
             client.portal.call(bridge.close)
+            client.portal.call(
+                join_kernel_thread_tasks, get_session_manager(client)
+            )
 
 
 def socket_url(bridge: SessionBridge, session_id: str = "s1") -> str:
@@ -100,20 +104,11 @@ def assert_reconnect_alert(websocket: WebSocketTestSession) -> None:
     )
 
 
-def completed(event: dict[str, Any], run_id: str) -> bool:
-    """Whether `event` is the kernel's completed-run for the host run."""
-    return (
-        event["event"] == "marimo"
-        and event["data"]["marimo"]["op"] == "completed-run"
-        and event["data"]["marimo"]["run_id"] == run_id
-    )
-
-
 def receive_completed_run(
     websocket: WebSocketTestSession, run_id: str
 ) -> None:
-    """Read until the host run's cycle has ended; an edit's cycle may come first."""
-    while not completed(websocket.receive_json(), run_id):
+    """Read until this run reaches its terminal host state."""
+    while not is_completed_run(websocket.receive_json(), run_id):
         pass
 
 
@@ -171,7 +166,7 @@ def test_editor_opens_with_the_results_an_earlier_session_stored(
 
 @pytest.mark.parametrize(
     "kinds",
-    [None, "marimo", "marimo,run", "marimo,run,execution,output,console"],
+    [None, "marimo,run", "marimo,run,execution,output,console"],
 )
 def test_editor_starts_and_runs_through_the_host_socket(
     client: TestClient, editor_host: SessionBridge, kinds: str | None
@@ -213,8 +208,13 @@ def test_editor_starts_and_runs_through_the_host_socket(
         while True:
             event = websocket.receive_json()
             messages.append(event)
-            if completed(event, response.json()["id"]):
+            if is_completed_run(event, response.json()["id"]):
                 break
+        assert not any(
+            event["event"] == "marimo"
+            and event["data"]["marimo"]["op"] == "completed-run"
+            for event in messages
+        )
         received_types = {event["event"] for event in messages}
         if kinds is None:
             assert "run" in received_types
@@ -311,7 +311,7 @@ def test_widget_callback_console_is_routed_to_its_defining_cell(
         last_seq = -1
         while True:
             frame = socket.receive_json()
-            if completed(frame, response.json()["id"]):
+            if is_completed_run(frame, response.json()["id"]):
                 break
             if frame["event"] == "console":
                 stdout.append(frame["data"]["console"]["content"]["text"])
@@ -482,7 +482,7 @@ def test_editor_receives_native_attachment_snapshots_and_changes(
 def test_reconnect_keeps_state_and_refresh_replays_it(
     client: TestClient, editor_host: SessionBridge
 ) -> None:
-    url = f"{socket_url(editor_host)}&kinds=marimo,console,execution"
+    url = f"{socket_url(editor_host)}&kinds=marimo,run,console,execution"
     with client.websocket_connect(url) as websocket:
         receive_notification(websocket, "kernel-ready")
         cell_id = first_cell_id(client, "s1")
@@ -511,7 +511,7 @@ def test_reconnect_keeps_state_and_refresh_replays_it(
         )
         assert_reconnect_alert(websocket)
     with client.websocket_connect(
-        f"{socket_url(editor_host, 's2')}&kinds=marimo,console,execution"
+        f"{socket_url(editor_host, 's2')}&kinds=marimo,run,console,execution"
     ) as websocket:
         retained = socket_snapshot(websocket)
         [console] = [
@@ -918,3 +918,62 @@ def test_untitled_editor_restarts_its_runtime_through_the_host(
                 receive_completed_run(ws, response.json()["id"])
         finally:
             client.portal.call(bridge.close)
+
+
+def test_disconnect_before_startup_finishes_leaves_session_for_cleanup(
+    client: TestClient,
+    editor_host: SessionBridge,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = get_session_manager(client)
+    create_session = manager._create_session
+    release = asyncio.Event()
+
+    async def delayed_startup(*args: Any) -> Any:
+        startup = args[-1]
+        startup.notify(
+            StartupProgressNotification(
+                phase="starting-kernel", logs="Starting", log_mode="replace"
+            )
+        )
+        await release.wait()
+        return await create_session(*args)
+
+    monkeypatch.setattr(manager, "_create_session", delayed_startup)
+    with client.websocket_connect(socket_url(editor_host)) as websocket:
+        receive_notification(websocket, "startup-progress")
+
+    async def finish_startup() -> None:
+        release.set()
+        (pending,) = manager._pending.values()
+        await asyncio.wait_for(asyncio.shield(pending.task), timeout=5)
+        assert manager._pending
+
+    assert client.portal is not None
+    client.portal.call(finish_startup)
+
+
+def test_editor_receives_the_document_while_its_kernel_starts(
+    client: TestClient,
+    editor_host: SessionBridge,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del editor_host
+    sent: list[bool] = []
+
+    async def wait_for_startup(**kwargs: Any) -> None:
+        # Starting a session blocks the event loop, so the snapshot must
+        # have been sent by the time it begins.
+        sent.append(kwargs["session_consumer"]._ready_sent.is_set())
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(
+        get_session_manager(client), "create_session", wait_for_startup
+    )
+    with client.websocket_connect(
+        "/ws?session_id=s1&access_token=fake-token"
+    ) as socket:
+        events = socket_snapshot(socket)
+
+    assert {"cell", "document"} <= {event["event"] for event in events}
+    assert sent == [True]

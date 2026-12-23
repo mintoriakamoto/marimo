@@ -63,7 +63,6 @@ import {
 } from "@/core/notebook/document/__tests__/fixtures";
 import { variablesAtom } from "@/core/variables/state";
 import { storageNamespacesAtom } from "@/core/storage/state";
-import { initialRunCompletedAtom } from "../../kernel/state";
 import { connectionAtom, startupProgressAtom } from "../../network/connection";
 import { generateSessionId } from "../../kernel/session";
 import { RuntimeManager } from "../../runtime/runtime";
@@ -77,9 +76,16 @@ import {
 } from "../../notebook/replica/__tests__/fixtures";
 import { MockExecutions } from "@/__mocks__/executions";
 import { VirtualFileTracker } from "@/core/static/virtual-file-tracker";
+import { mockAnimationFrames } from "@/__mocks__/animation-frames";
+
 import { useNotebookSession } from "../useNotebookSession";
 import type { CellAnalysis } from "@marimo-team/client/protocol";
 import { type NotebookTransport, StreamStopped } from "@marimo-team/client";
+
+let advanceFrame: () => void;
+beforeEach(() => {
+  advanceFrame = mockAnimationFrames();
+});
 
 const C1 = cellId("c1");
 
@@ -131,12 +137,18 @@ function connection(fake: FakeTransport) {
     }
     return attempt;
   };
+  // Each delivery represents a complete frame. Tests can group events explicitly.
+  const frame = (...messages: unknown[]) => {
+    messages.forEach((message) => current().receive(message));
+    advanceFrame();
+  };
   return {
+    frame,
     open: () => current().open(),
-    receive: (message: unknown) => current().receive(message),
+    receive: (message: unknown) => frame(message),
     /** Deliver a notification as the session routes frame it. */
     send: (notification: unknown) =>
-      current().receive({ event: "marimo", data: { marimo: notification } }),
+      frame({ event: "marimo", data: { marimo: notification } }),
     /** Deliver a snapshot of the notebook, ending in the stream's `ready`. */
     ready: () => {
       for (const message of fixtureMessages("notebook-events.sse")) {
@@ -145,6 +157,7 @@ function connection(fake: FakeTransport) {
           break;
         }
       }
+      advanceFrame();
     },
     /** End the connection so the stream reconnects. */
     drop: () => current().drop(),
@@ -632,18 +645,6 @@ describe("useNotebookSession messages", () => {
       x: { name: "x", declaredBy: ["c1"], usedBy: [] },
     });
   });
-
-  it("records completion of the initial run", () => {
-    const notification = {
-      op: "completed-run",
-      run_id: null,
-      outcome: "succeeded",
-      error: null,
-    } satisfies NotificationPayload["data"];
-    expect(store.get(initialRunCompletedAtom)).toBe(false);
-    receive({ id: "42", event: "marimo", data: { marimo: notification } });
-    expect(store.get(initialRunCompletedAtom)).toBe(true);
-  });
 });
 
 it("waits for the stream's snapshot before marking the session connected", async () => {
@@ -1013,7 +1014,7 @@ it.each(["callback-output", "pdb-output"] as const)(
   },
 );
 
-it.each(["live", "replay"])(
+it.each(["live", "replay", "batched"])(
   "interleaves %s command output with untimed execution items",
   async (mode) => {
     const store = createStore();
@@ -1051,7 +1052,7 @@ it.each(["live", "replay"])(
         }
         conn.receive(event);
       }
-      conn.send({
+      const callback = {
         op: "callback-output",
         cell_id: id,
         replace: mode === "replay",
@@ -1064,12 +1065,26 @@ it.each(["live", "replay"])(
           },
         ],
         after_seq: [0],
-      });
-      if (mode === "live") {
-        conn.receive(line(1, "C"));
+      };
+      if (mode === "batched") {
+        conn.frame(
+          { event: "marimo", data: { marimo: callback } },
+          line(1, "C"),
+        );
+      } else {
+        conn.send(callback);
+        if (mode === "live") {
+          conn.receive(line(1, "C"));
+        }
       }
     });
     expect(rows()).toEqual(["ABC"]);
+    const messages = () =>
+      store
+        .get(notebookAtom)
+        .cellLogs.flat()
+        .map((log) => log.message);
+    expect(messages()).toEqual(mode === "replay" ? [] : ["B", "C"]);
     act(() => {
       conn.receive({ event: "console.removed", data: { id: "line-0" } });
       conn.receive({ event: "console.removed", data: { id: "line-1" } });
@@ -1315,7 +1330,10 @@ it("clears the private debugger prompt and transcript when editing moves to anot
   });
   expect(rows()).toEqual([]);
   expect(
-    store.get(notebookAtom).cellLogs.map((log) => log.message),
+    store
+      .get(notebookAtom)
+      .cellLogs.flat()
+      .map((log) => log.message),
   ).not.toContain("private debugger");
   expect(store.get(pendingPdbInputAtom)).toBeNull();
 });
@@ -1393,27 +1411,30 @@ it("opens and closes the debugger prompt on the failed cell", async () => {
   expect(store.get(pendingPdbInputAtom)).toBeNull();
 });
 
-it("replaces gutter breakpoints with the session's replayed state", async () => {
+it("keeps streamed notebook breakpoints when the runtime is removed", async () => {
   const store = createStore();
-  const staleCell = cellId("stale");
   const currentCell = cellId("current");
-  store.set(breakpointsAtom, new Map([[staleCell, new Set([1])]]));
   const fake = withTransport();
   vi.mocked(useRuntimeManager).mockReturnValue(makeRuntimeManager());
   renderConnectionHook(store);
   await started();
   const conn = connection(fake);
   await act(async () => conn.open());
-
+  act(() => conn.ready());
   act(() =>
-    conn.send({ op: "breakpoints", breakpoints: { [currentCell]: [2, 4] } }),
+    conn.receive({
+      event: "marimo.breakpoints",
+      data: {
+        "marimo.breakpoints": {
+          cells: { [currentCell]: [2, 4] },
+        },
+      },
+    }),
   );
+  act(() => conn.receive({ event: "runtime.removed", data: { id: "r1" } }));
   expect(store.get(breakpointsAtom)).toEqual(
     new Map([[currentCell, new Set([2, 4])]]),
   );
-
-  act(() => conn.send({ op: "breakpoints", breakpoints: {} }));
-  expect(store.get(breakpointsAtom)).toEqual(new Map());
 });
 
 describe("connection notice", () => {

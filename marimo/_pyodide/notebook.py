@@ -13,14 +13,26 @@ import msgspec
 
 from marimo import _loggers
 from marimo._core import backend as be, protocol
-from marimo._core.calls import OperationCall, dispatch
 from marimo._core.document import Document
-from marimo._core.errors import Conflict, Invalid, NotFound
+from marimo._core.errors import (
+    Conflict,
+    Invalid,
+    NotFound,
+    PreconditionFailed,
+)
 from marimo._core.executions import Executions
+from marimo._core.handlers import (
+    Context,
+    HostHandlers,
+    NotebookHandlers,
+    dispatch,
+    dispatch_mutation,
+)
 from marimo._core.host import Host
 from marimo._core.ids import mint
 from marimo._core.notebook import Notebook
 from marimo._core.operations import Mutations, problem
+from marimo._core.result import Ok, Result
 from marimo._messaging.input import InputReply
 from marimo._messaging.notebook.outputs import scratchpad_snapshot
 from marimo._messaging.notification import (
@@ -36,6 +48,7 @@ from marimo._runtime.commands import (
     ExecuteCellCommand,
     ExecuteCellsCommand,
     ExecuteScratchpadCommand,
+    UpdateUserConfigCommand,
 )
 from marimo._runtime.context.kernel_context import KernelRuntimeContext
 from marimo._runtime.context.types import safe_get_context
@@ -43,6 +56,11 @@ from marimo._runtime.layout.layout import (
     LayoutConfig,
     layout_config_to_data_uri,
 )
+from marimo._server.extensions.configuration import (
+    _generated as configuration_api,
+)
+from marimo._server.extensions.configuration.extension import Configuration
+from marimo._server.extensions.scope import NotebookScope, RuntimeAccess
 from marimo._server.host import document as documents
 from marimo._server.host.analysis import HostAnalyzer
 from marimo._server.host.events import EditorNotifications, serialize_event
@@ -71,6 +89,7 @@ if TYPE_CHECKING:
 LOGGER = _loggers.marimo_logger()
 
 _OPERATIONS = (
+    *(op.ID for op in configuration_api.OPERATIONS),
     "notebook.edit",
     "notebook.save",
     "runtime.run",
@@ -404,6 +423,7 @@ class PyodideNotebook:
         self._allow_input = False
         self._backend: WorkerBackend | None = None
         self.host = Host(operations=_OPERATIONS)
+        self._configuration: Configuration | None = None
         project_id = mint(protocol.ProjectId, "p")
         self.id = mint(protocol.NotebookId, "n")
         self.host.update_project(
@@ -432,6 +452,9 @@ class PyodideNotebook:
         )
 
         self.mutations = Mutations(self.host)
+        self._api: protocol.api.Api[Context] = protocol.api.Api(
+            host=HostHandlers(), notebook=NotebookHandlers(self)
+        )
 
     def _initialize(self, record: protocol.Notebook, sink: Sink) -> Notebook:
         cells, config = documents.from_file_manager(self._session.app_manager)
@@ -451,9 +474,27 @@ class PyodideNotebook:
             saved_etag=document.etag,
             analyzer=HostAnalyzer(),
         )
+        self._notebook_configuration_scope = NotebookScope(
+            notebook, RuntimeAccess(), configuration_api.event
+        )
+        self._configuration = Configuration(
+            self._session.config_manager,
+            self._notebook_configuration_scope,
+            writable=self._session.mode is SessionMode.EDIT,
+        )
+        self._configuration.activate = self._activate_configuration
         # The page starts the kernel; the notebook adopts it as its runtime.
         notebook.adopt(backend.attach)
         return notebook
+
+    def _activate_configuration(
+        self, command: UpdateUserConfigCommand
+    ) -> None:
+        self._session._initial_user_config = (
+            self._session.config_manager.get_config(hide_secrets=False)
+        )
+        if self._backend is not None:
+            self._backend.apply(command)
 
     def _observe(self, notebook_id: str, message: be.Message) -> None:
         try:
@@ -524,6 +565,12 @@ class PyodideNotebook:
 
         # Snapshot and subscriptions are established in the same event-loop turn.
         initial = self.host.events(cursor, notebook_id=self.id, kinds=wanted)
+        if cursor is None or isinstance(initial[0].event, protocol.ResetEvent):
+            ready = initial.pop()
+            event = self._notebook_configuration_scope._snapshot()
+            if event is not None and event.wanted(wanted):
+                initial.append(event)
+            initial.append(ready)
         unsubscribe = self.host.subscribe(
             lambda event: emit(serialize_event(event)),
             notebook_id=self.id,
@@ -565,19 +612,37 @@ class PyodideNotebook:
         status: int
         body: msgspec.Struct | None
         try:
-            call = msgspec.json.decode(raw, type=OperationCall)
+            call = msgspec.json.decode(
+                raw, type=protocol.api.Call | configuration_api.Call
+            )
         except msgspec.DecodeError as e:
             failure = problem("invalid-request", str(e))
             status, body = failure.status, failure
         else:
-            status, body = await dispatch(
-                self.mutations,
-                self,
-                call,
-                request=None,
-                allow_input=self._allow_input,
-            )
+            if isinstance(call, configuration_api.Call):
+                status, body = await dispatch_mutation(
+                    self.mutations,
+                    call,
+                    notebook_id=call.params.notebook_id,
+                    key=call.headers.idempotency_key,
+                    handle=lambda: self._handle_configuration(call),
+                )
+            else:
+                status, body = await dispatch(
+                    self.mutations,
+                    self._api,
+                    call,
+                    Context(allow_input=self._allow_input),
+                )
         return msgspec.json.encode({"status": status, "body": body}).decode()
+
+    async def _handle_configuration(
+        self, call: configuration_api.Call
+    ) -> protocol.api.Result:
+        await self.host.notebook(call.params.notebook_id)
+        assert self._configuration is not None
+        handlers = self._configuration
+        return await configuration_api.handle(handlers, call)
 
     async def edit(
         self,
@@ -585,11 +650,12 @@ class PyodideNotebook:
         changes: Sequence[protocol.Change],
         *,
         request_id: str,
-    ) -> protocol.EditResponse:
+    ) -> Result[protocol.EditResponse, PreconditionFailed]:
         notebook = await self.host.notebook(notebook_id)
         self.refresh()
         result = notebook.edit(changes, request_id=request_id)
-        self._apply_to_session(notebook, notify=True)
+        if result.ok:
+            self._apply_to_session(notebook, notify=True)
         return result
 
     def _apply_to_session(self, notebook: Notebook, *, notify: bool) -> None:
@@ -655,7 +721,7 @@ class PyodideNotebook:
         if_match: Sequence[str] | None,
         decisions: Mapping[str, str],
         request_id: str,
-    ) -> protocol.EditResponse:
+    ) -> Result[protocol.EditResponse, PreconditionFailed]:
         notebook = await self.host.notebook(notebook_id)
         async with self._save_lock:
             if decisions:
@@ -663,7 +729,9 @@ class PyodideNotebook:
             if self._persist is None:
                 raise Conflict("Notebook persistence is unavailable")
             if if_match is not None:
-                notebook.require_revision(if_match)
+                current = notebook.require_revision(if_match)
+                if not current.ok:
+                    return current
             revision = notebook.document
             manager = self._session.app_manager
             path = Path(manager.filename or "notebook.py")
@@ -682,7 +750,7 @@ class PyodideNotebook:
             document = notebook.mark_saved(
                 revision.etag, request_id=request_id
             )
-            return protocol.EditResponse(document=document, cells={})
+            return Ok(protocol.EditResponse(document=document, cells={}))
 
     def close(self) -> None:
         self._closed = True
@@ -691,4 +759,6 @@ class PyodideNotebook:
         for subscription_id in list(self._subscriptions):
             self.unsubscribe(subscription_id)
         self.mutations.replies.clear()
+        if self._configuration is not None:
+            self._configuration.close()
         self.host.remove_notebook(self.id)

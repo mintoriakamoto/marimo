@@ -1,7 +1,9 @@
 # Copyright 2026 Marimo. All rights reserved.
 from __future__ import annotations
 
+import random
 from functools import partial
+from itertools import permutations
 from unittest.mock import patch
 
 import pytest
@@ -10,6 +12,7 @@ from marimo._ast import compiler
 from marimo._ast.visitor import Name, VariableData
 from marimo._dependencies.dependencies import DependencyManager
 from marimo._runtime import dataflow
+from marimo._runtime.dataflow.edges import resolve_cell_references
 from marimo._runtime.runner import by_refs
 from marimo._runtime.runner.by_refs import _get_ancestors
 from marimo._types.ids import CellId_t
@@ -73,7 +76,7 @@ def test_ancestors_from_compiled_cells(
 
 @pytest.mark.skipif(not HAS_DUCKDB, reason="requires duckdb")
 @pytest.mark.parametrize("reverse_order", [False, True])
-def test_ancestor_analysis_preserves_sql_registration_order(
+def test_sql_ancestors_are_independent_of_registration_order(
     reverse_order: bool,
 ) -> None:
     sources = [
@@ -90,7 +93,9 @@ def test_ancestor_analysis_preserves_sql_registration_order(
     graph = dataflow.DirectedGraph()
     for cid, cell in cells.items():
         graph.register_cell(cid, cell)
-    expected = {"0", "1"} if reverse_order else {"1"}
+    expected = {"0", "1"}
+    assert graph.parents["1"] == {"0"}
+    assert graph.children["0"] == {"1"}
     assert graph.ancestors(CellId_t("2")) == expected
     assert (
         dataflow.get_ancestors_from_cells(cells, {CellId_t("2")}) == expected
@@ -569,6 +574,284 @@ def test_topological_sort_complex() -> None:
 
 @pytest.mark.skipif(not HAS_DUCKDB, reason="duckdb is required")
 class TestSQL:
+    @staticmethod
+    def _sql_graph(
+        cells: list[tuple[str, str]], reverse_order: bool
+    ) -> dataflow.DirectedGraph:
+        graph = dataflow.DirectedGraph()
+        for cid, sql in reversed(cells) if reverse_order else cells:
+            cell_id = CellId_t(cid)
+            cell = compiler.compile_cell(f"mo.sql(f{sql!r})", cell_id=cell_id)
+            graph.register_cell(cell_id, cell)
+        return graph
+
+    @pytest.mark.parametrize("reverse_order", [False, True])
+    @pytest.mark.parametrize(
+        ("definition", "query", "depends"),
+        [
+            ("CREATE TABLE Orders (i INT)", "SELECT * FROM Orders", True),
+            ("CREATE TABLE orders (i INT)", "SELECT * FROM orders", True),
+            ("ATTACH 'x.db' AS MyDb", "SELECT * FROM MyDb.t", True),
+            ("ATTACH 'x.db' AS MyDb", "FROM mydb.main.T", True),
+            ("ATTACH 'x.db' AS MyDb", "FROM other.MyDb.t", False),
+            ("CREATE TABLE a.t (i INT)", "SELECT * FROM b.t", False),
+            ("CREATE TABLE a.t (i INT)", "CREATE TABLE b.t AS FROM a.t", True),
+            ("CREATE TABLE Sales.Orders (i INT)", "FROM SALES.orders", True),
+            ("CREATE TABLE Sales.Orders (i INT)", "FROM Orders", True),
+            ("CREATE TABLE Orders (i INT)", "FROM Sales.Orders", True),
+            ("CREATE SCHEMA Sales", "CREATE VIEW sales.v AS SELECT 1", True),
+            ("CREATE SCHEMA s", "CREATE TABLE other.s.t (i INT)", False),
+            ("CREATE SCHEMA db.s", "CREATE TABLE db.s.t (i INT)", True),
+            ("CREATE SCHEMA db.s", "CREATE TABLE other.s.t (i INT)", False),
+            ("CREATE SCHEMA db.s", "CREATE TABLE s.t (i INT)", False),
+            (
+                "CREATE TABLE db.s AS SELECT 1 AS i",
+                "CREATE SCHEMA db.s; CREATE TABLE db.s.copy AS FROM db.s",
+                True,
+            ),
+            ("CREATE TEMP TABLE main.t AS SELECT 1", "FROM temp.main.t", True),
+            (
+                "CREATE TEMPORARY VIEW main.v AS SELECT 1",
+                "FROM temp.main.v",
+                True,
+            ),
+            ("CREATE TABLE main.t (i INT)", "FROM temp.main.t", False),
+            ("CREATE TEMP TABLE main.t (i INT)", "FROM main.t", True),
+            ("CREATE TEMP TABLE main.t (i INT)", "FROM temp.t", True),
+            ("USE db; CREATE TABLE main.t (i INT)", "FROM db.t", True),
+            (
+                "CREATE TABLE memory.s.t AS SELECT 1",
+                "USE db; CREATE SCHEMA s; FROM memory.s.t",
+                True,
+            ),
+            (
+                "USE memory; CREATE TABLE memory.main.mid AS FROM S.T",
+                "USE db; CREATE TABLE s.t AS FROM memory.main.mid",
+                True,
+            ),
+            ("USE db; CREATE SCHEMA s", "CREATE TABLE db.s.t (i INT)", True),
+            ("USE main; CREATE TABLE s.t (i INT)", "FROM memory.s.t", True),
+            (
+                "USE db; USE main; CREATE TABLE s.t (i INT)",
+                "FROM db.s.t",
+                True,
+            ),
+            ("USE db.main; CREATE TABLE s.t (i INT)", "FROM db.s.t", True),
+            (
+                "CREATE TABLE memory.s.t (i INT)",
+                "USE db; CREATE TABLE s.t (i INT); USE memory; FROM s.t",
+                True,
+            ),
+            ("USE db; CREATE TABLE s.t AS SELECT 1", "FROM db.s.t", True),
+            ("CREATE TABLE db.s.t (i INT)", "USE db; FROM s.t", True),
+            ("USE db; CREATE TABLE s.t (i INT)", "FROM other.s.t", False),
+            ("USE db; CREATE TABLE s.t (i INT)", "FROM memory.s.t", False),
+            ("USE db; CREATE TABLE other.s.t (i INT)", "FROM db.s.t", False),
+            ("CREATE TABLE s.t (i INT); USE db", "FROM db.s.t", False),
+            ("CREATE TABLE db.main.t (i INT)", "FROM db.t", True),
+            ("CREATE TABLE memory.s.t (i INT)", "FROM s.t", True),
+            ("CREATE TABLE db.other.t (i INT)", "FROM db.t", False),
+            ("CREATE TABLE db.t (i INT)", "FROM DB.main.t", True),
+            ("CREATE TABLE db.t (i INT)", "FROM DB.other.t", False),
+            ("CREATE TABLE s.t (i INT)", "FROM memory.s.t", True),
+            ("CREATE TABLE s.t (i INT)", "FROM db.s.t", False),
+            ("CREATE TABLE db.s.t (i INT)", "FROM other.s.t", False),
+            ("CREATE TABLE db.s.t (i INT)", "FROM db.other.t", False),
+            ('CREATE VIEW "My View" AS SELECT 1', 'FROM "My View"', True),
+            (
+                'CREATE TABLE "Sales.Orders" (i INT)',
+                'FROM "Sales.Orders"',
+                True,
+            ),
+            (
+                'CREATE TABLE "Sales.Orders" (i INT)',
+                "FROM Sales.Orders",
+                False,
+            ),
+        ],
+    )
+    def test_sql_dependencies(
+        self, definition: str, query: str, depends: bool, reverse_order: bool
+    ) -> None:
+        cells = [("create", definition), ("read", query)]
+        graph = self._sql_graph(cells, reverse_order)
+
+        assert graph.parents == {
+            "create": set(),
+            "read": {"create"} if depends else set(),
+        }
+        assert graph.children == {
+            "create": {"read"} if depends else set(),
+            "read": set(),
+        }
+
+    @pytest.mark.parametrize(
+        ("definition", "query"),
+        [
+            ("CREATE TABLE db.t AS SELECT 1", "USE db; FROM db.t"),
+            ("USE db; CREATE TABLE db.t AS SELECT 1", "FROM db.t"),
+            (
+                "CREATE SCHEMA db.s; CREATE TABLE db.s.t AS SELECT 1",
+                "USE db; FROM s.t; FROM db.s.t",
+            ),
+            (
+                "CREATE SCHEMA db.s; CREATE TABLE db.s.t AS SELECT 1",
+                "USE db; FROM db.s.t; FROM s.t",
+            ),
+        ],
+    )
+    def test_catalog_aliases_after_use(
+        self, definition: str, query: str
+    ) -> None:
+        attach, create, read = map(CellId_t, ("attach", "create", "read"))
+        cells = [
+            (attach, "ATTACH ':memory:' AS db"),
+            (create, definition),
+            (read, query),
+        ]
+        for order in permutations(cells):
+            graph = self._sql_graph(list(order), reverse_order=False)
+            assert graph.parents[read] == {attach, create}
+            assert read in graph.children[attach]
+            assert read in graph.children[create]
+
+    @pytest.mark.parametrize("source", ["src", "memory"])
+    def test_copy_from_catalog_shorthand(self, source: str) -> None:
+        attach, create, copy = map(CellId_t, ("attach", "create", "copy"))
+        cells = [
+            (attach, "ATTACH ':memory:' AS src; ATTACH ':memory:' AS dst"),
+            (create, f"CREATE TABLE {source}.orders AS SELECT 1 AS id"),
+            (copy, f"USE dst; CREATE TABLE copied AS FROM {source}.orders"),
+        ]
+        for order in permutations(cells):
+            graph = self._sql_graph(list(order), reverse_order=False)
+            assert graph.parents[copy] == {attach, create}
+            assert graph.children[create] == {copy}
+            assert dataflow.get_ancestors_from_cells(graph.cells, {copy}) == {
+                attach,
+                create,
+            }
+
+    def test_late_attach_updates_shorthand_cycle(self) -> None:
+        attach, create, read = map(CellId_t, ("attach", "create", "read"))
+        graph = self._sql_graph(
+            [
+                (create, "CREATE TABLE src.orders AS FROM copied"),
+                (read, "USE dst; CREATE TABLE copied AS FROM src.orders"),
+                (attach, "ATTACH ':memory:' AS src; ATTACH ':memory:' AS dst"),
+            ],
+            reverse_order=False,
+        )
+        assert graph.parents[read] == {create, attach}
+        assert graph.cycles
+        graph.delete_cell(attach)
+        assert not graph.parents[read]
+        assert not graph.children[create]
+        assert graph.parents[create] == {read}
+        assert not graph.cycles
+
+    @pytest.mark.parametrize("reverse_order", [False, True])
+    def test_reads_across_catalog_switches(self, reverse_order: bool) -> None:
+        graph = self._sql_graph(
+            [
+                ("local", "CREATE TABLE memory.s.t AS SELECT 1"),
+                ("remote", "CREATE TABLE db.s.t AS SELECT 2"),
+                ("read", "USE db; FROM s.t; USE memory; FROM s.t"),
+            ],
+            reverse_order,
+        )
+        assert graph.parents["read"] == {"local", "remote"}
+        assert graph.children["local"] == graph.children["remote"] == {"read"}
+
+    @pytest.mark.parametrize("reverse_order", [False, True])
+    def test_copy_to_another_catalog(self, reverse_order: bool) -> None:
+        graph = self._sql_graph(
+            [
+                ("source", "CREATE TABLE s.t AS SELECT 1 AS i"),
+                ("copy", "CREATE TABLE intermediate AS FROM S.T"),
+                ("dest", "CREATE TABLE db.s.t AS FROM intermediate"),
+            ],
+            reverse_order,
+        )
+
+        assert graph.parents == {
+            "source": set(),
+            "copy": {"source"},
+            "dest": {"copy"},
+        }
+        assert not graph.cycles
+
+    @pytest.mark.parametrize("reverse_order", [False, True])
+    def test_catalog_and_table_share_a_schema_key(
+        self, reverse_order: bool
+    ) -> None:
+        definition = (
+            "ATTACH ':memory:' AS db; "
+            "CREATE TABLE db.main.s (i INT); CREATE SCHEMA db.s"
+        )
+        graph = self._sql_graph(
+            [("create", definition), ("read", "FROM db.s")], reverse_order
+        )
+
+        assert graph.parents["read"] == {"create"}
+        assert graph.children["create"] == {"read"}
+        reader = CellId_t("read")
+        assert resolve_cell_references(
+            reader, graph.cells[reader], graph, graph.definition_registry
+        ) == {"db": {"create"}, "db.main.s": {"create"}}
+
+    @pytest.mark.parametrize("reverse_order", [False, True])
+    def test_dotted_catalog_and_qualified_schema(
+        self, reverse_order: bool
+    ) -> None:
+        graph = self._sql_graph(
+            [
+                ("catalog", "ATTACH ':memory:' AS db"),
+                ("schema", "CREATE SCHEMA db.s"),
+                ("dotted", "ATTACH ':memory:' AS \"db.s\""),
+                ("qualified_read", "FROM db.s.t"),
+                ("dotted_read", 'FROM "db.s".t'),
+            ],
+            reverse_order,
+        )
+
+        assert not graph.get_multiply_defined()
+        assert graph.parents["qualified_read"] == {"catalog"}
+        assert graph.parents["dotted_read"] == {"dotted"}
+        assert graph.children["dotted"] == {"dotted_read"}
+        assert graph.get_referring_cells('"db.s"', language="sql") == {
+            "dotted_read"
+        }
+
+    @pytest.mark.parametrize("reverse_order", [False, True])
+    def test_same_leaf_in_multiple_schemas(self, reverse_order: bool) -> None:
+        cells = [
+            ("create", "CREATE TABLE a.t (i INT); CREATE TABLE b.t (i INT)"),
+            ("a", "FROM a.t"),
+            ("b", "FROM b.t"),
+            ("c", "FROM c.t"),
+        ]
+        graph = self._sql_graph(cells, reverse_order)
+
+        assert graph.children["create"] == {"a", "b"}
+        assert graph.parents["a"] == graph.parents["b"] == {"create"}
+        assert not graph.parents["c"]
+
+    @pytest.mark.parametrize("reverse_order", [False, True])
+    def test_dotted_schema_in_same_reader(self, reverse_order: bool) -> None:
+        cells = [
+            ("qualified", "CREATE TABLE a.b.t (i INT)"),
+            ("quoted", 'CREATE TABLE "a.b".t (i INT)'),
+            ("read", 'FROM a.b.t; FROM "a.b".t'),
+        ]
+        graph = self._sql_graph(cells, reverse_order)
+
+        assert graph.parents["read"] == {"qualified", "quoted"}
+        assert (
+            graph.children["qualified"] == graph.children["quoted"] == {"read"}
+        )
+        assert not graph.get_multiply_defined()
+
     @pytest.mark.parametrize(
         ("code1", "code2"),
         [
@@ -1066,6 +1349,7 @@ def test_is_disabled() -> None:
     graph.register_cell("3", fourth_cell)
 
     # No cells are disabled initially
+    assert graph.disabled_cells() == set()
     assert not graph.is_disabled("0")
     assert not graph.is_disabled("1")
     assert not graph.is_disabled("2")
@@ -1075,6 +1359,7 @@ def test_is_disabled() -> None:
     graph.cells["0"].config.disabled = True
 
     # All cells should be considered disabled
+    assert graph.disabled_cells() == {"0", "1", "2", "3"}
     assert graph.is_disabled("0")
     assert graph.is_disabled("1")
     assert graph.is_disabled("2")
@@ -1096,6 +1381,7 @@ def test_is_disabled() -> None:
     graph.cells["2"].config.disabled = True
 
     # Now all cells except the first should be disabled
+    assert graph.disabled_cells() == {"1", "2", "3"}
     assert not graph.is_disabled("0")
     assert graph.is_disabled("1")
     assert graph.is_disabled("2")
@@ -1124,6 +1410,7 @@ def test_is_disabled() -> None:
     graph.register_cell("2", third_cell)
 
     # The disconnected cell should not be affected by other disabled cells
+    assert graph.disabled_cells() == {"0", "1"}
     assert not graph.is_disabled("2")
 
 
@@ -1518,6 +1805,8 @@ def test_directed_graph_copy() -> None:
 
     graph.register_cell("0", cell1)
 
+    cell1.config.disabled = True
+
     # Mock compile_cell to verify it's called with filename
     with patch("marimo._ast.compiler.compile_cell") as mock_compile:
         mock_compile.return_value = parse_cell(code)
@@ -1533,6 +1822,8 @@ def test_directed_graph_copy() -> None:
         # Verify the copied graph has the same structure
         assert len(copied_graph.cells) == 1
         assert set(copied_graph.cells.keys()) == {"0"}
+
+        assert copied_graph.disabled_cells() == {"0"}
 
         # Verify import workspace data is preserved
         for cell_id in copied_graph.cells:
@@ -1789,6 +2080,72 @@ def test_is_any_ancestor_errored() -> None:
     assert not graph.is_any_ancestor_errored("0")
     assert not graph.is_any_ancestor_errored("1")
     assert not graph.is_any_ancestor_errored("2")
+
+
+def test_is_any_ancestor_stale_and_disabled() -> None:
+    graph = dataflow.DirectedGraph()
+    # Create a chain: 0 -> 1 -> 2
+    graph.register_cell("0", parse_cell("x = 0"))
+    graph.register_cell("1", parse_cell("y = x"))
+    graph.register_cell("2", parse_cell("z = y"))
+
+    for cell_id in ("0", "1", "2"):
+        assert not graph.is_any_ancestor_stale(cell_id)
+        assert not graph.is_any_ancestor_disabled(cell_id)
+
+    graph.cells["0"].set_stale(stale=True)
+    graph.cells["1"].configure({"disabled": True})
+
+    assert not graph.is_any_ancestor_stale("0")  # no ancestors
+    assert graph.is_any_ancestor_stale("1")  # parent
+    assert graph.is_any_ancestor_stale("2")  # grandparent
+    assert not graph.is_any_ancestor_disabled("0")
+    assert not graph.is_any_ancestor_disabled("1")  # itself, not an ancestor
+    assert graph.is_any_ancestor_disabled("2")
+
+
+def test_is_any_ancestor_excludes_the_cell_in_a_cycle() -> None:
+    graph = dataflow.DirectedGraph()
+    # Create a cycle: 0 -> 1 -> 0, with a child 2 of both
+    graph.register_cell("0", parse_cell("x = y"))
+    graph.register_cell("1", parse_cell("y = x"))
+    graph.register_cell("2", parse_cell("z = x + y"))
+
+    graph.cells["0"].set_run_result_status("exception")
+
+    # A cell on a cycle reaches itself, but is not its own ancestor
+    assert not graph.is_any_ancestor_errored("0")
+    assert graph.is_any_ancestor_errored("1")
+    assert graph.is_any_ancestor_errored("2")
+
+
+def test_name_indexes_match_cells_after_edits() -> None:
+    names = ["a", "b", "c", "d"]
+    statements = [
+        *(f"{x} = {y}" for x in names for y in names if x != y),
+        *(f"del {x}" for x in names),
+    ]
+    rng = random.Random(0)
+    graph = dataflow.DirectedGraph()
+    for step in range(300):
+        cell_id = CellId_t(str(rng.randrange(12)))
+        # Replace the cell, as editing its code does
+        if cell_id in graph.cells:
+            graph.delete_cell(cell_id)
+        if rng.random() < 0.7:
+            graph.register_cell(cell_id, parse_cell(rng.choice(statements)))
+
+        cells = graph.cells.items()
+        for name in names:
+            assert graph.referring_cells(name) == {
+                cid for cid, cell in cells if name in cell.refs
+            }, step
+            assert graph.deleting_cells(name) == {
+                cid for cid, cell in cells if name in cell.deleted_refs
+            }, step
+            assert graph.definitions.get(name, set()) == {
+                cid for cid, cell in cells if name in cell.defs
+            }, step
 
 
 def test_is_any_ancestor_errored_marimo_error() -> None:

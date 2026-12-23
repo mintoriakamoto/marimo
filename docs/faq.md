@@ -208,7 +208,7 @@ referencing the global variable are run automatically_.
 If you have many UI elements or don't know the elements
 you'll create until runtime, use `marimo.ui.array` and `marimo.ui.dictionary`
 to create UI elements that wrap other UI elements (`sliders =
-mo.ui.array([slider(1, 100) for _ in range(n_sliders)])`).
+mo.ui.array([mo.ui.slider(1, 100) for _ in range(n_sliders)])`).
 
 All this and more is explained in the UI tutorial. Run it with
 
@@ -240,6 +240,28 @@ Access the last submitted value of the text area with `form.value`.
 Import `marimo` (as `mo`) in a notebook, and use the `mo.md` function.
 Learn more in the [outputs guide](guides/outputs.md#markdown)
 or by running `marimo tutorial markdown`.
+
+<a name="faq-logging"></a>
+
+### How do I use logging?
+
+You can use Python's standard
+[`logging`](https://docs.python.org/3/library/logging.html) module. In the editor,
+messages appear below the cell and in **Logs** in the
+[developer panel](guides/editor_features/panels.md). Configure logging levels in
+Python to control which messages are emitted:
+
+```python
+import logging
+
+logging.basicConfig(level=logging.INFO)
+logging.info("Loading data")
+logging.warning("Some rows contain missing values")
+```
+
+For apps served with `marimo run`, console output goes to the invoking terminal
+by default. Pass the `--redirect-console-to-browser` CLI flag to `marimo run`
+to send console output to the browser instead.
 
 <a name="faq-plots"></a>
 
@@ -277,7 +299,7 @@ plt.gca()
 
 Use [`marimo.mpl.interactive`][marimo.mpl.interactive].
 
-```bash
+```python
 fig, ax = plt.subplots()
 ax.plot([1, 2])
 mo.mpl.interactive(ax)
@@ -449,10 +471,10 @@ This is necessary because [in Python, closures are late-binding](https://docs.py
 
 Our "SQL" cells are really just Python under the hood to keep notebooks as pure Python scripts. By default, we use `f-strings` for SQL strings, which lets you interpolate Python values into SQL like `SELECT * from table where value < {min}`.
 
-To escape real `{` / `}` that you don't want interpolated, use double `\{\{...\}\}`:
+To escape real `{` / `}` that you don't want interpolated, use double `{{...}}`:
 
 ```sql
-SELECT unnest([\{\{'a': 42, 'b': 84\}\}, \{\{'a': 100, 'b': NULL\}\}]);
+SELECT unnest([{{'a': 42, 'b': 84}}, {{'a': 100, 'b': NULL}}]);
 ```
 
 Interpolation inserts values into the SQL text; it isn't parameter binding. To use input that other people control in a query, see the section on [avoiding SQL injection](guides/working_with_data/sql.md#avoiding-sql-injection).
@@ -487,7 +509,7 @@ For Python 3.12+, marimo additionally implements annotation scoping.
 
 ### How do I use dotenv?
 
-The package `dotenv`'s `loadenv()` function does not work out-of-the box in
+The package `python-dotenv`'s `load_dotenv()` function does not work out-of-the box in
 marimo. Instead, use `dotenv.load_dotenv(dotenv.find_dotenv(usecwd=True))`.
 
 <a name="faq-packages"></a>
@@ -574,6 +596,22 @@ notebook to an `ipynb` file, or export to `HTML`:
 
 1. export to ipynb: `marimo export ipynb my_notebook.py -o my_notebook.ipynb --include-outputs`
 2. export to HTML: `marimo export html my_notebook.py -o my_notebook.html`
+
+### Should I add `__marimo__/` to my `.gitignore`?
+
+Yes, if you're sharing just the notebook source. Commit the `.py` file and
+any inputs the notebook needs. Adding `__marimo__/` to your `.gitignore`
+doesn't affect local runs, but Git will skip new files in that directory,
+including saved cell outputs.
+
+To share outputs, [thumbnails](guides/publishing/thumbnails.md), or HTML and
+`.ipynb` exports, replace the whole-directory rule with
+`**/__marimo__/cache/` to ignore only [persistent caches](api/caching.md).
+
+For [static molab previews](guides/publishing/github.md) to show cell outputs,
+commit the notebook's [session JSON file](guides/exporting/sessions.md).
+Check it for sensitive data first. To exclude saved outputs while keeping
+other files, add `**/__marimo__/session/` to your `.gitignore`.
 
 <a name="faq-github-preview"></a>
 

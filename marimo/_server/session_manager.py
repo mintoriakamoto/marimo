@@ -15,7 +15,10 @@ from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
 from marimo import _loggers
+from marimo._ast.load import notebook_code, read_notebook
 from marimo._config.manager import MarimoConfigManager
+from marimo._core.ids import mint
+from marimo._runtime.agent_messaging import AgentConnection
 from marimo._runtime.commands import (
     SerializedCLIArgs,
     SerializedQueryParams,
@@ -46,10 +49,12 @@ from marimo._session.file_watcher_integration import (
 )
 from marimo._session.managers.ipc import KernelStartupError
 from marimo._session.model import ConnectionState, SessionMode
+from marimo._session.notebook.file_manager import app_config
 from marimo._session.session import Session, SessionImpl
 from marimo._session.session_repository import SessionRepository
 from marimo._session.startup import SessionStartup
 from marimo._session.types import KernelState
+from marimo._session.virtual_files import SessionVirtualFiles, VirtualFileIndex
 from marimo._types.ids import ConsumerId, SessionId, StableSessionId
 from marimo._utils.asyncio_utils import fire_and_forget
 from marimo._utils.file_watcher import FileWatcherManager
@@ -57,6 +62,8 @@ from marimo._utils.file_watcher import FileWatcherManager
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from marimo._ast.app_config import _AppConfig
+    from marimo._runtime.virtual_file.storage import FileRegistration
     from marimo._session.notebook import AppFileManager
 
 LOGGER = _loggers.marimo_logger()
@@ -101,6 +108,7 @@ class SessionManager:
         sandbox: bool = False,
         isolate_apps: bool = False,
         execute_opengraph_generators: bool = False,
+        agent_messaging_url: str | None = None,
     ) -> None:
         # Core configuration
         self.workspace = workspace
@@ -115,6 +123,7 @@ class SessionManager:
         self._config_manager = config_manager
         self.sandbox = sandbox
         self.execute_opengraph_generators = execute_opengraph_generators
+        self._agent_messaging_url = agent_messaging_url
 
         # When running multiple apps, each app runs in an isolated  host
         # process, to avoid collisions in sys.modules and other Python global
@@ -125,6 +134,7 @@ class SessionManager:
                 sandbox=sandbox,
             )
 
+        self._virtual_files: VirtualFileIndex = {}
         self._repository = SessionRepository()
         self._pending: dict[str, _PendingSession] = {}
         self._connection_locks: WeakValueDictionary[str, asyncio.Lock] = (
@@ -133,10 +143,10 @@ class SessionManager:
         self._closed = False
 
         def _get_code() -> str:
-            defaults = AppDefaults.from_config_manager(config_manager)
-            if workspace.get_unique_file_key() is not None:
-                app = workspace.get_single_app_file_manager(defaults).app
-                return "".join(code for code in app.cell_manager.codes())
+            key = workspace.get_unique_file_key()
+            if key is not None:
+                notebook = read_notebook(workspace.resolve(key))
+                return notebook_code(notebook) if notebook is not None else ""
 
             files = list(flatten_files(workspace.files))
             entries = [
@@ -158,7 +168,7 @@ class SessionManager:
 
         # Initialize resume strategy
         self._resume_strategy = create_resume_strategy(
-            mode, self._repository, self._resolve_file_key
+            mode, self._repository, self.resolve_file_key
         )
 
         # Add recents tracking listener
@@ -191,6 +201,35 @@ class SessionManager:
         """Get all sessions as a dict."""
         return self._repository.sessions
 
+    def get_virtual_file(self, filename: str) -> FileRegistration | None:
+        entry = self._virtual_files.get(filename)
+        return entry[1] if entry is not None else None
+
+    def notebook_path(self, key: MarimoFileKey) -> str | None:
+        """The file that `key` names, or `None` for a notebook without one.
+
+        Raises:
+            HTTPException: If the workspace does not serve the file.
+        """
+        if self.mode is SessionMode.EDIT and not key.startswith(NEW_FILE):
+            self.workspace.register_allowed_path(key)
+        return self.workspace.resolve(key)
+
+    @property
+    def config_manager(self) -> MarimoConfigManager:
+        return self._config_manager
+
+    def app_config(self, key: MarimoFileKey) -> _AppConfig:
+        """The app config of the notebook that `key` names.
+
+        The file is parsed and no cell is compiled.
+
+        Raises:
+            HTTPException: If the workspace does not serve the file.
+        """
+        defaults = AppDefaults.from_config_manager(self._config_manager)
+        return app_config(read_notebook(self.notebook_path(key)), defaults)
+
     def app_manager(self, key: MarimoFileKey) -> AppFileManager:
         """Get the app manager for the given key."""
         defaults = AppDefaults.from_config_manager(self._config_manager)
@@ -215,7 +254,7 @@ class SessionManager:
         self, session_id: SessionId, file_key: MarimoFileKey
     ) -> str:
         if self.mode == SessionMode.EDIT:
-            return self._resolve_file_key(file_key) or file_key
+            return self.resolve_file_key(file_key) or file_key
         return session_id
 
     async def create_session(
@@ -306,6 +345,8 @@ class SessionManager:
                     self._pending.pop(key)
                 raise RuntimeError("Session already has a main consumer")
             if previous_id != session_id:
+                if self._repository.get_sync(session_id) is not None:
+                    raise KernelStartupError("Session ID already in use")
                 self._repository.update_session_id_sync(
                     previous_id, session_id
                 )
@@ -372,7 +413,9 @@ class SessionManager:
         from marimo._runtime.commands import AppMetadata
         from marimo._runtime.patches import extract_docstring_from_header
 
-        extensions: list[SessionExtension] = []
+        extensions: list[SessionExtension] = [
+            SessionVirtualFiles(self._virtual_files)
+        ]
         if self.watch:
             extensions.append(
                 SessionFileWatcherExtension(
@@ -381,8 +424,21 @@ class SessionManager:
                 )
             )
 
+        stable_id = mint(StableSessionId, "sess")
+        agent_connection = (
+            AgentConnection(
+                url=self._agent_messaging_url,
+                session_id=stable_id,
+                auth_token=str(self.auth_token),
+                server_token=str(self.skew_protection_token),
+            )
+            if self.mode == SessionMode.EDIT
+            and self._agent_messaging_url is not None
+            else None
+        )
         session = await SessionImpl.create(
             initialization_id=file_key,
+            stable_id=stable_id,
             startup=startup,
             session_consumer=None,
             mode=self.mode,
@@ -395,6 +451,8 @@ class SessionManager:
                 docstring=extract_docstring_from_header(
                     app_file_manager.app._app._header
                 ),
+                agent_connection=agent_connection,
+                publish_virtual_files=True,
             ),
             app_file_manager=app_file_manager,
             config_manager=self._config_manager,
@@ -418,7 +476,10 @@ class SessionManager:
             else None,
         )
 
-        # Add to repository
+        # Edit-mode launches for different notebooks can overlap.
+        if self._repository.get_sync(session_id) is not None:
+            session.close()
+            raise KernelStartupError("Session ID already in use")
         self._repository.add_sync(session_id, session)
 
         # Emit session created event (triggers file watcher attachment, recents, etc.)
@@ -515,10 +576,10 @@ class SessionManager:
     ) -> Session | None:
         """Get a session by file key."""
         return self._repository.get_by_file_key(
-            file_key, resolved_path=self._resolve_file_key(file_key)
+            file_key, resolved_path=self.resolve_file_key(file_key)
         )
 
-    def _resolve_file_key(self, file_key: MarimoFileKey) -> str | None:
+    def resolve_file_key(self, file_key: MarimoFileKey) -> str | None:
         """Best-effort canonical absolute path for a file key.
 
         File keys can be workspace-relative, so resolving against the server

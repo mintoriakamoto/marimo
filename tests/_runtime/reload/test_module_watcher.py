@@ -9,7 +9,7 @@ import threading
 import time
 import types
 from queue import Queue
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import pytest
 from reload_test_utils import random_modname, update_file
@@ -19,6 +19,7 @@ from marimo._config.config import DEFAULT_CONFIG
 from marimo._dependencies.dependencies import DependencyManager
 from marimo._runtime.commands import (
     DeleteCellCommand,
+    ExecuteStaleCellsCommand,
     UpdateUserConfigCommand,
 )
 from marimo._runtime.reload.autoreload import ModuleReloader
@@ -29,10 +30,14 @@ from marimo._runtime.reload.module_watcher import (
 )
 from marimo._runtime.runtime import Kernel
 from tests.conftest import ExecReqProvider, MockedKernel
+from tests.performance import assert_call_budget
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from contextlib import AbstractContextManager
+
+    from marimo._runtime.commands import CommandMessage
+    from marimo._types.ids import CellId_t
 
 INTERVAL = 0.2
 
@@ -689,7 +694,11 @@ def _park_watcher(
     real_check_modules = mw._check_modules
 
     def gated(**kwargs: Any) -> dict[str, int]:
-        if modname in reloader.watcher_modules_mtimes and not release.is_set():
+        if (
+            kwargs["reloader"] is reloader
+            and modname in reloader.watcher_modules_mtimes
+            and not release.is_set()
+        ):
             parked.set()
             release.wait(timeout=10)
         return real_check_modules(**kwargs)
@@ -738,7 +747,9 @@ async def test_reload_self_import_cycle_race_with_other_cell(
     from the watcher. Cells that import dependents of the module are still
     marked stale (#10191)."""
     k = execution_kernel
-    sys.path.append(str(tmp_path))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    commands: Queue[CommandMessage] = Queue()
+    monkeypatch.setattr(k, "enqueue_control_request", commands.put)
 
     py_function_file = tmp_path / pathlib.Path(py_modname + "_helper" + ".py")
     py_function_file.write_text(
@@ -778,18 +789,22 @@ async def test_reload_self_import_cycle_race_with_other_cell(
     reloader = k.autoreload_manager._reloader
     assert reloader is not None
     parked, release = _park_watcher(monkeypatch, reloader, py_modname)
-    assert await _wait_for(parked.is_set)
+    try:
+        assert await asyncio.to_thread(parked.wait, 30)
 
-    # The unrelated cell's run reloads the edited module first and consumes
-    # the mtime change the kernel tracks.
-    update_file(py_file, "def func(): return 2")
-    await k.run([exec_req.get_with_id(er_3.cell_id, "pass")])
-    assert not k.graph.cells[er_1.cell_id].stale
-    release.set()
+        # The unrelated cell's run reloads the edited module first and consumes
+        # the mtime change the kernel tracks.
+        update_file(py_file, "def func(): return 2")
+        await k.run([exec_req.get_with_id(er_3.cell_id, "pass")])
+        assert not k.graph.cells[er_1.cell_id].stale
+    finally:
+        release.set()
 
-    assert await _wait_for(lambda: k.graph.cells[er_1.cell_id].stale)
+    command = await asyncio.to_thread(commands.get, timeout=30)
+    assert isinstance(command, ExecuteStaleCellsCommand)
+    assert k.graph.cells[er_1.cell_id].stale
     assert k.graph.cells[er_2.cell_id].stale
-    await k.run_stale_cells()
+    await k.handle_message(command)
     assert k.globals["x"] == 4
 
 
@@ -969,6 +984,34 @@ class TestDependsOn:
         )
         assert result is True
 
+    @pytest.mark.parametrize(
+        ("target_package", "expected"),
+        [("mypkg", True), ("mypkg_extra", False)],
+    )
+    def test_depends_on_imported_package_submodule(
+        self,
+        tmp_path: pathlib.Path,
+        monkeypatch: pytest.MonkeyPatch,
+        target_package: str,
+        expected: bool,
+    ):
+        monkeypatch.syspath_prepend(tmp_path)
+        package = tmp_path / "mypkg"
+        package.mkdir()
+        (package / "__init__.py").touch()
+        app = tmp_path / "app.py"
+        app.write_text("import mypkg\n")
+
+        src = types.ModuleType("app")
+        src.__file__ = str(app)
+        target = types.ModuleType(f"{target_package}.utils")
+        target.__file__ = str(tmp_path / target_package / "utils.py")
+
+        result = _depends_on(
+            src, {target}, {target.__file__}, set(), ModuleReloader()
+        )
+        assert result is expected
+
     def test_depends_on_no_dependency(self):
         """Test _depends_on returns False when no dependency"""
         src_module = types.ModuleType("src")
@@ -1109,6 +1152,108 @@ class TestGetExcludedModules:
 class TestCheckModules:
     """Unit tests for the _check_modules function"""
 
+    def test_nameless_import_does_not_hide_changes(
+        self, tmp_path: pathlib.Path
+    ):
+        from unittest.mock import MagicMock
+
+        path = tmp_path / "edited.py"
+        path.write_text("x = 1")
+        edited = types.ModuleType("edited")
+        edited.__file__ = str(path)
+        modules = {"optional": MagicMock(), "edited": edited}
+        reloader = ModuleReloader()
+        reloader.check_for_watcher(modules)
+
+        update_file(path, "x = 2")
+        assert set(_check_modules(modules, reloader, modules)) == {"edited"}
+
+    def test_changed_transitive_package_import(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.syspath_prepend(tmp_path)
+        package = tmp_path / "pkg"
+        package.mkdir()
+        (package / "__init__.py").touch()
+        (package / "alpha.py").touch()
+        beta = package / "beta.py"
+        beta.touch()
+        wrapper = tmp_path / "wrapper.py"
+        wrapper.write_text("import pkg")
+        app = tmp_path / "app.py"
+        app.write_text("import wrapper")
+
+        modules = {}
+        for name, path in (
+            ("app", app),
+            ("wrapper", wrapper),
+            ("pkg.beta", beta),
+        ):
+            module = types.ModuleType(name)
+            module.__file__ = str(path)
+            modules[name] = module
+        watched = {"app": modules["app"]}
+        reloader = ModuleReloader()
+        reloader.check_for_watcher(modules)
+
+        update_file(beta, "x = 1")
+        assert "app" in _check_modules(watched, reloader, modules)
+
+        update_file(wrapper, "import pkg.alpha")
+        assert "app" in _check_modules(watched, reloader, modules)
+        update_file(beta, "x = 2")
+        assert "app" not in _check_modules(watched, reloader, modules)
+
+        update_file(wrapper, "import pkg")
+        assert "app" in _check_modules(watched, reloader, modules)
+        update_file(beta, "x = 3")
+        assert "app" in _check_modules(watched, reloader, modules)
+
+    def test_changes_to_sibling_modules(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.syspath_prepend(tmp_path)
+        package = tmp_path / "pkg"
+        package.mkdir()
+        init = package / "__init__.py"
+        init.touch()
+
+        def write_module(name: str, code: str) -> types.ModuleType:
+            path = tmp_path.joinpath(*name.split(".")).with_suffix(".py")
+            path.write_text(code)
+            module = types.ModuleType(name)
+            module.__file__ = str(path)
+            return module
+
+        modules = {
+            "pkg": types.ModuleType("pkg"),
+            "pkg.alpha": write_module("pkg.alpha", "x = 1"),
+            "pkg.beta": write_module("pkg.beta", "y = 1"),
+        }
+        modules["pkg"].__file__ = str(init)
+        wrappers = {
+            name: write_module(name, code)
+            for name, code in {
+                "alphauser": "from pkg.alpha import x",
+                "betauser": "from pkg.beta import y",
+                "childuser": "from pkg import alpha",
+                "both": "import pkg\nimport pkg.alpha",
+            }.items()
+        }
+        reloader = ModuleReloader()
+        reloader.check_for_watcher(modules)
+
+        update_file(package / "beta.py", "y = 2")
+        assert set(_check_modules(wrappers, reloader, modules)) == {
+            "betauser",
+            "both",
+        }
+
+        update_file(init, "z = 3")
+        assert set(_check_modules(wrappers, reloader, modules)) == set(
+            wrappers
+        )
+
     def test_check_modules_detects_stale(self, tmp_path: pathlib.Path):
         """Test _check_modules detects stale modules"""
         import importlib
@@ -1129,6 +1274,20 @@ class TestCheckModules:
         stale = _check_modules(modules, reloader, sys.modules)
 
         assert "test_check_mod" in stale
+
+    def test_blocked_import_does_not_hide_changes(
+        self, tmp_path: pathlib.Path
+    ):
+        path = tmp_path / "edited.py"
+        path.write_text("x = 1")
+        edited = types.ModuleType("edited")
+        edited.__file__ = str(path)
+        modules = {"blocked_optional": None, "edited": edited}
+        reloader = ModuleReloader()
+        reloader.check_for_watcher(modules)
+
+        update_file(path, "x = 2")
+        assert set(_check_modules(modules, reloader, modules)) == {"edited"}
 
     def test_check_modules_no_stale(self):
         """Test _check_modules with no stale modules"""
@@ -1902,3 +2061,164 @@ async def test_reload_output_goes_to_the_cell(
     update_file(py_file, "value = !\n")
     await k.run([exec_req.get_with_id(er.cell_id, er.code)])
     assert "SyntaxError" in "".join(mocked_kernel.stderr.messages)
+
+
+@pytest.fixture
+def reload_budget_kernel(
+    execution_kernel: Kernel, monkeypatch: pytest.MonkeyPatch
+) -> Kernel:
+    # Measure a run with no edits reported by the filesystem watcher.
+    monkeypatch.setattr(mw, "watch_modules", lambda *_: None)
+    config = copy.deepcopy(DEFAULT_CONFIG)
+    config.runtime.auto_reload = "lazy"
+    execution_kernel.set_user_config(
+        UpdateUserConfigCommand(config=config.to_dict())
+    )
+    return execution_kernel
+
+
+@pytest.mark.parametrize("n_cells", [2, 20])
+async def test_run_scans_modules_once(
+    reload_budget_kernel: Kernel, exec_req: ExecReqProvider, n_cells: int
+) -> None:
+    """One scan per run, plus each cell's check of the modules it imported."""
+    k = reload_budget_kernel
+    with assert_call_budget({ModuleReloader.check: n_cells + 1}):
+        await k.run([exec_req.get(f"x{i} = {i}") for i in range(n_cells)])
+    assert k.globals[f"x{n_cells - 1}"] == n_cells - 1
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected_checks"), [("empty_run", 3), ("non_cell", 5)]
+)
+async def test_nested_entry_does_not_rescan_outer_run(
+    reload_budget_kernel: Kernel,
+    exec_req: ExecReqProvider,
+    monkeypatch: pytest.MonkeyPatch,
+    entry: Literal["empty_run", "non_cell"],
+    expected_checks: int,
+) -> None:
+    k = reload_budget_kernel
+
+    async def run_nested() -> int:
+        if entry == "empty_run":
+            await k.run([])
+        else:
+            with k._install_execution_context(cell_id=er_1.cell_id):
+                pass
+        return 1
+
+    monkeypatch.setitem(k.globals, "run_nested", run_nested)
+    er_1 = exec_req.get("x = await run_nested()")
+    er_2 = exec_req.get("y = x + 1")
+    with assert_call_budget({ModuleReloader.check: expected_checks}):
+        await k.run([er_1, er_2])
+    assert k.globals["y"] == 2
+
+
+def _edit_before_cell(
+    monkeypatch: pytest.MonkeyPatch,
+    k: Kernel,
+    cell_id: CellId_t,
+    edit: Callable[[], None],
+) -> None:
+    """Run `edit` once, mid-run, just before `cell_id` enters its scope."""
+    manager = k.autoreload_manager
+    real_cell_scope = manager.cell_scope
+    done = threading.Event()
+
+    def cell_scope() -> AbstractContextManager[None]:
+        if manager._running_cell == cell_id and not done.is_set():
+            done.set()
+            edit()
+        return real_cell_scope()
+
+    monkeypatch.setattr(manager, "cell_scope", cell_scope)
+
+
+async def test_mid_run_edit_seen_by_watcher_reloads_for_later_cells(
+    tmp_path: pathlib.Path,
+    py_modname: str,
+    execution_kernel: Kernel,
+    exec_req: ExecReqProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    k = execution_kernel
+    monkeypatch.syspath_prepend(str(tmp_path))
+    py_file = tmp_path / pathlib.Path(py_modname + ".py")
+    py_file.write_text("def foo():\n    return 1\n")
+
+    config = copy.deepcopy(DEFAULT_CONFIG)
+    config.runtime.auto_reload = "lazy"
+    k.set_user_config(UpdateUserConfigCommand(config=config.to_dict()))
+    er_1 = exec_req.get(f"from {py_modname} import foo")
+    er_2 = exec_req.get("x = foo()")
+    await k.run([er_1, er_2])
+    assert k.globals["x"] == 1
+
+    reloader = k.autoreload_manager.reloader
+    assert reloader is not None
+
+    def edit() -> None:
+        update_file(py_file, "def foo():\n    return 2\n")
+        for _ in range(50):
+            if py_modname in reloader.stale_modules:
+                return
+            time.sleep(INTERVAL / 2)
+        raise AssertionError("watcher did not record the edit")
+
+    _edit_before_cell(monkeypatch, k, er_2.cell_id, edit)
+    await k.run([er_1, er_2])
+    assert k.globals["x"] == 2
+
+
+@pytest.mark.parametrize("mode", ["lazy", "autorun"])
+async def test_mid_run_edit_missed_by_run_leaves_later_cells_stale(
+    tmp_path: pathlib.Path,
+    py_modname: str,
+    execution_kernel: Kernel,
+    exec_req: ExecReqProvider,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["lazy", "autorun"],
+) -> None:
+    """A cell that runs before the watcher sees an edit is marked stale
+    once it does."""
+    k = execution_kernel
+    monkeypatch.syspath_prepend(str(tmp_path))
+    py_file = tmp_path / pathlib.Path(py_modname + ".py")
+    py_file.write_text("def foo():\n    return 1\n")
+
+    queue: Queue[CommandMessage] = Queue()
+    monkeypatch.setattr(k, "enqueue_control_request", queue.put)
+    config = copy.deepcopy(DEFAULT_CONFIG)
+    config.runtime.auto_reload = mode
+    k.set_user_config(UpdateUserConfigCommand(config=config.to_dict()))
+    er_1 = exec_req.get(f"from {py_modname} import foo")
+    er_2 = exec_req.get("x = foo()")
+    await k.run([er_1, er_2])
+
+    reloader = k.autoreload_manager.reloader
+    assert reloader is not None
+    parked, release = _park_watcher(monkeypatch, reloader, py_modname)
+    try:
+        assert await _wait_for(parked.is_set)
+        _edit_before_cell(
+            monkeypatch,
+            k,
+            er_2.cell_id,
+            lambda: update_file(py_file, "def foo():\n    return 2\n"),
+        )
+        await k.run([er_1, er_2])
+        assert k.globals["x"] == 1
+    finally:
+        release.set()
+
+    assert await _wait_for(lambda: k.graph.cells[er_2.cell_id].stale)
+    if mode == "autorun":
+        assert await _wait_for(lambda: not queue.empty())
+        command = queue.get_nowait()
+        assert isinstance(command, ExecuteStaleCellsCommand)
+        await k.handle_message(command)
+    else:
+        await k.run_stale_cells()
+    assert k.globals["x"] == 2

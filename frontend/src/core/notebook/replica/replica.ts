@@ -12,6 +12,8 @@ import {
 import type {
   AnalysisOutput as Analysis,
   Attachment,
+  BreakpointsOutput,
+  ConfigurationOutput,
   ExecutionOutput as HostExecution,
   Output as HostOutput,
   NotebookOutput,
@@ -26,6 +28,8 @@ import {
   type ConnectionStatus,
 } from "./connection";
 import { analysis } from "./resources/analysis";
+import { breakpoints } from "./resources/breakpoints";
+import { configuration } from "./resources/configuration";
 import { attachments } from "./resources/attachments";
 import { type Document, document } from "./resources/document";
 import {
@@ -55,6 +59,8 @@ export const EDITOR_EVENT_KINDS = [
   "output",
   "variable",
   "analysis",
+  "marimo.breakpoints",
+  "marimo.configuration",
   "marimo",
 ] as const;
 
@@ -120,6 +126,9 @@ export interface NotebookReplica {
    * disconnection keeps it. Connecting again or disconnecting replaces it.
    */
   readonly backendAtom: Atom<NotebookBackend | null>;
+  /** Breakpoints requested for the notebook. */
+  readonly breakpointsAtom: Atom<BreakpointsOutput | null>;
+  readonly configurationAtom: Atom<ConfigurationOutput | null>;
   /** Live attachments, empty until the stream is ready or while disconnected. */
   readonly attachmentsAtom: Atom<readonly Attachment[]>;
   /** The notebook's runtime, null while it has none or the stream is not ready. */
@@ -134,8 +143,8 @@ export interface NotebookReplica {
    */
   readonly executionsAtom: Atom<Executions>;
   /**
-   * Each document cell's last completed execution record, kept while it
-   * runs again and shown through a reset.
+   * Each document cell's last result, kept through reruns, superseded
+   * attempts, and resets.
    */
   readonly resultsAtom: Atom<Results>;
   /**
@@ -207,6 +216,8 @@ export function createNotebookReplica(
     document,
     analysis,
     attachments,
+    breakpoints,
+    configuration,
     runtime,
     executions,
   });
@@ -333,6 +344,8 @@ export function createNotebookReplica(
     shownDocumentAtom,
     backendAtom,
     attachmentsAtom,
+    breakpointsAtom: atom((get) => get(shownAtom).resources.breakpoints),
+    configurationAtom: atom((get) => get(shownAtom).resources.configuration),
     runtimeAtom,
     executionsAtom,
     resultsAtom,
@@ -459,6 +472,18 @@ export function createNotebookReplica(
         return;
       }
       const after = store.get(streamAtom);
+      if (
+        event.event === "ready" &&
+        before.resources.executions.pendingItems?.size
+      ) {
+        Logger.warn(
+          "Dropped notebook items at ready because their executions were missing",
+          {
+            missingExecutionCount:
+              before.resources.executions.pendingItems.size,
+          },
+        );
+      }
       if (event.event === "ready" && before.phase === "snapshot") {
         for (const execution of after.resources.executions.executions.values()) {
           observeExecution(execution.record, true);

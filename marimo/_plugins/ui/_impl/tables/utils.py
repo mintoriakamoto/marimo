@@ -17,7 +17,7 @@ from marimo._plugins.ui._impl.tables.table_manager import (
     TableManager,
     TableManagerFactory,
 )
-from marimo._utils.narwhals_utils import can_narwhalify
+from marimo._utils.narwhals_utils import try_from_native
 
 MANAGERS: list[TableManagerFactory] = [
     PandasTableManagerFactory(),
@@ -25,13 +25,20 @@ MANAGERS: list[TableManagerFactory] = [
     IbisTableManagerFactory(),
 ]
 
+# Exact types, not `isinstance`: a subclass could implement a dataframe protocol.
+_NEVER_TABLE_TYPES: frozenset[type] = frozenset(
+    {type(None), bool, int, float, complex, str, bytes}
+)
+
 
 def get_table_manager(data: Any) -> TableManager[Any]:
     return get_table_manager_or_none(data) or DefaultTableManager(data)
 
 
 def get_table_manager_or_none(data: Any) -> TableManager[Any] | None:
-    if data is None:
+    data_type = type(data)
+    # Custom metaclasses can override hashing and equality.
+    if type(data_type) is type and data_type in _NEVER_TABLE_TYPES:
         return None
 
     # Try to find a manager specifically for the data type
@@ -45,7 +52,8 @@ def get_table_manager_or_none(data: Any) -> TableManager[Any] | None:
                 return manager(data)
 
     # Fallback to generic NarwhalsTableManager
-    if can_narwhalify(data, eager_only=False):
-        return NarwhalsTableManager.from_dataframe(data)
+    frame = try_from_native(data)
+    if frame is not None:
+        return NarwhalsTableManager(frame)
 
     return None

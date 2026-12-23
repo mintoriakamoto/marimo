@@ -33,6 +33,7 @@ from marimo._messaging.errors import (
 from marimo._messaging.notification import (
     CellNotification,
     ExecutionNotification,
+    RemoveUIElementsNotification,
     VariablesNotification,
     VariableValuesNotification,
 )
@@ -62,9 +63,12 @@ from tests._messaging.mocks import MockStderr, MockStream
 from tests._runtime._helpers.factories import default_app_metadata
 from tests._runtime._helpers.session import mocked_kernel_session
 from tests.conftest import ExecReqProvider, MockedKernel, mock_pyodide
+from tests.performance import assert_call_budget
 
 if TYPE_CHECKING:
     from collections.abc import Coroutine, Sequence
+
+    from marimo._ast.cell import CellImpl
 
 
 def _check_edges(error: Error, expected_edges: Sequence[EdgeWithVar]) -> None:
@@ -78,6 +82,23 @@ HAS_SQL = DependencyManager.duckdb.has() and DependencyManager.polars.has()
 
 
 class TestExecution:
+    async def test_shared_descendant_disposed_once(
+        self, any_kernel: Kernel, exec_req: ExecReqProvider
+    ) -> None:
+        left = exec_req.get("x = 1")
+        right = exec_req.get("y = 2")
+        leaf = exec_req.get("z = x + y")
+        await any_kernel.run([left, right, leaf])
+
+        item = Mock()
+        item.dispose.return_value = False  # Retry on the next lifecycle.
+        ctx = get_context()
+        ctx.cell_lifecycle_registry.inject(leaf.cell_id, item)
+        for expected_calls in (1, 2):
+            await any_kernel.run([left, right])
+            assert item.dispose.call_count == expected_calls
+            item.dispose.assert_called_with(context=ctx, deletion=False)
+
     async def test_expected_gloals(self, any_kernel: Kernel):
         k = any_kernel
         await k.run(
@@ -4360,7 +4381,7 @@ class TestStateTransitions:
         assert k.graph.cells[er_2.cell_id].runtime_state == "idle"
 
     @staticmethod
-    async def test_variables_broadcast_always(
+    async def test_variables_broadcast_only_on_change(
         mocked_kernel: MockedKernel, exec_req: ExecReqProvider
     ) -> None:
         k = mocked_kernel.k
@@ -4378,7 +4399,7 @@ class TestStateTransitions:
         )
         assert initial_messages == 1
 
-        # Re-running same cell should now broadcast Variables
+        # Re-running the same cell leaves declarations unchanged
         stream.messages.clear()
         await k.run([er])
         assert (
@@ -4387,7 +4408,7 @@ class TestStateTransitions:
                 for m in stream.operations
                 if isinstance(m, VariablesNotification)
             )
-            == 1
+            == 0
         )
 
         # Adding a new variable should broadcast Variables
@@ -4415,7 +4436,7 @@ class TestStateTransitions:
             == 1
         )
 
-        # Modifying value without changing edges/defs should now broadcast
+        # Modifying a value without changing edges/defs needs no broadcast
         stream.messages.clear()
         er_2.code = "y = 2"
         await k.run([exec_req.get_with_id(er_2.cell_id, er_2.code)])
@@ -4425,7 +4446,7 @@ class TestStateTransitions:
                 for m in stream.operations
                 if isinstance(m, VariablesNotification)
             )
-            == 1
+            == 0
         )
 
         # Deleting a cell should broadcast Variables
@@ -4439,6 +4460,36 @@ class TestStateTransitions:
             )
             == 1
         )
+
+    @staticmethod
+    async def test_variables_empty_and_reordered(
+        mocked_kernel: MockedKernel, exec_req: ExecReqProvider
+    ) -> None:
+        k = mocked_kernel.k
+        stream = mocked_kernel.stream
+
+        def declarations() -> list[VariablesNotification]:
+            return [
+                m
+                for m in stream.operations
+                if isinstance(m, VariablesNotification)
+            ]
+
+        er = exec_req.get("pass")
+        await k.run([er])
+        assert declarations() == [VariablesNotification(variables=[])]
+        stream.messages.clear()
+        await k.run([er])
+        assert declarations() == []
+
+        await k.run([exec_req.get_with_id(er.cell_id, "z = 1\na = 2")])
+        assert [v.name for v in declarations()[0].variables] == ["a", "z"]
+        stream.messages.clear()
+        await k.run([exec_req.get_with_id(er.cell_id, "a = 3\nz = 4")])
+        assert declarations() == []
+
+        await k.delete_cell(DeleteCellCommand(cell_id=er.cell_id))
+        assert declarations() == [VariablesNotification(variables=[])]
 
     @staticmethod
     async def test_variables_broadcast_on_usage_change(
@@ -5037,6 +5088,46 @@ async def test_annotation_walrus_in_lambda_stays_local(
 
 class TestMarkdownHandling:
     """Test markdown cell handling during kernel instantiation."""
+
+    async def test_markdown_output_during_startup_compilation(
+        self, mocked_kernel: MockedKernel
+    ) -> None:
+        requests = (
+            ExecuteCellCommand(cell_id="intro", code='mo.md("Intro")'),
+            ExecuteCellCommand(cell_id="mo", code="import marimo as mo"),
+            ExecuteCellCommand(cell_id="body", code='mo.md("Body")'),
+            ExecuteCellCommand(cell_id="tail", code="x = 1"),
+        )
+        outputs_before_compile: dict[CellId_t, list[CellId_t]] = {}
+
+        def observe(code: str, cell_id: CellId_t, **kwargs: Any) -> CellImpl:
+            outputs_before_compile[cell_id] = [
+                op.cell_id
+                for op in mocked_kernel.stream.cell_notifications
+                if op.output is not None
+            ]
+            return compile_cell(code, cell_id=cell_id, **kwargs)
+
+        with patch(
+            "marimo._runtime.runtime.compile_cell", side_effect=observe
+        ):
+            await mocked_kernel.k.instantiate(
+                CreateNotebookCommand(
+                    execution_requests=requests,
+                    cell_ids=tuple(r.cell_id for r in requests),
+                    auto_run=False,
+                    set_ui_element_value_request=UpdateUIElementCommand(
+                        object_ids=[], values=[]
+                    ),
+                )
+            )
+
+        assert outputs_before_compile == {
+            "intro": [],
+            "mo": [],
+            "body": ["intro"],
+            "tail": ["intro", "body"],
+        }
 
     @pytest.mark.parametrize("auto_run", [True, False])
     @pytest.mark.parametrize("with_markdown", [True, False])
@@ -5756,7 +5847,6 @@ def test_missing_package_alert_after_mutation(
 @pytest.mark.parametrize("size", [10, 100])
 async def test_per_run_work_budget(k: Kernel, size: int) -> None:
     from marimo._runtime.executor import resolve_executor
-    from tests._runtime._helpers.performance import assert_call_budget
 
     requests = [
         ExecuteCellCommand(cell_id=CellId_t(str(i)), code=f"x_{i} = {i}")
@@ -5784,6 +5874,47 @@ async def test_per_run_work_budget(k: Kernel, size: int) -> None:
             k._invalidate_cell_state(request.cell_id)
 
 
+@pytest.mark.parametrize("size", [8, 64])
+async def test_dependency_chain_rerun_budget(k: Kernel, size: int) -> None:
+    requests = [
+        ExecuteCellCommand(
+            cell_id=CellId_t(str(i)),
+            code=f"x_{i} = x_{i - 1} + 1" if i else "x_0 = 0",
+        )
+        for i in range(size)
+    ]
+    await k.run(requests)
+    midpoint = requests[size // 2].cell_id
+    await k.set_cell_config(
+        UpdateCellConfigCommand(configs={midpoint: {"disabled": True}})
+    )
+
+    with assert_call_budget(
+        {
+            k.graph.disabled_cells: 1,
+            k.graph.is_disabled: 0,
+            k._dispose_descendants: 1,
+            k.graph.descendants: 0,
+            get_context().cell_lifecycle_registry.dispose: size,
+            k._variable_declarations: 0,
+        }
+    ):
+        await k.run(requests[:1])
+
+    assert k.globals[f"x_{size // 2 - 1}"] == size // 2 - 1
+    assert f"x_{size - 1}" not in k.globals
+    assert k.graph.cells[requests[-1].cell_id].disabled_transitively
+
+    # A changed declaration needs one rebuild, regardless of the name count.
+    with assert_call_budget(
+        {k._variable_declarations: 1, k.graph.get_referring_cells: 0}
+    ):
+        await k.run(
+            [ExecuteCellCommand(cell_id=CellId_t("new"), code="y = x_0")]
+        )
+    assert k.globals["y"] == 0
+
+
 def test_executor_cache_is_owned_by_each_kernel() -> None:
     from marimo._runtime.executor import resolve_executor
 
@@ -5797,3 +5928,117 @@ def test_executor_cache_is_owned_by_each_kernel() -> None:
         with mocked_kernel_session() as second:
             assert second.kernel._executor is not first_executor
         assert resolver.call_count == 2
+
+
+@pytest.mark.parametrize("action", ["rerun", "replace", "delete"])
+async def test_cell_cleanup_includes_virtual_files_without_widgets(
+    mocked_kernel: MockedKernel, exec_req: ExecReqProvider, action: str
+) -> None:
+    kernel = mocked_kernel.k
+    await kernel.run([exec_req.get("import marimo as mo")])
+    cell = exec_req.get("mo.Html('<img src=\"/@file/old.png\">')")
+    await kernel.run([cell])
+    mocked_kernel.stream.messages.clear()
+
+    if action == "delete":
+        await kernel.delete_cell(DeleteCellCommand(cell_id=cell.cell_id))
+    elif action == "replace":
+        await kernel.run([exec_req.get_with_id(cell.cell_id, "None")])
+    else:
+        await kernel.run([cell])
+
+    assert (
+        RemoveUIElementsNotification(cell_id=cell.cell_id)
+        in mocked_kernel.stream.parsed_operations
+    )
+
+
+async def test_cached_widget_cleanup_before_replacement(
+    mocked_kernel: MockedKernel, exec_req: ExecReqProvider
+) -> None:
+    kernel = mocked_kernel.k
+    await kernel.run(
+        [
+            exec_req.get("import functools"),
+            exec_req.get("import marimo as mo"),
+            exec_req.get(
+                "@functools.lru_cache\ndef slider():\n    return mo.ui.slider(0, 10)"
+            ),
+        ]
+    )
+    cell = exec_req.get("s = slider()\ns")
+    await kernel.run([cell])
+    original = kernel.globals["s"]
+    await kernel.run([cell])
+    assert kernel.globals["s"] is original
+    mocked_kernel.stream.messages.clear()
+
+    await kernel.run(
+        [exec_req.get_with_id(cell.cell_id, "s = mo.ui.slider(20, 30)\ns")]
+    )
+
+    replacement = kernel.globals["s"]
+    assert (replacement._id, replacement.value) == (original._id, 20)
+    messages = mocked_kernel.stream.parsed_operations
+    cleanup = messages.index(
+        RemoveUIElementsNotification(cell_id=cell.cell_id)
+    )
+    output = next(
+        i
+        for i, message in enumerate(messages)
+        if isinstance(message, CellNotification)
+        and message.cell_id == cell.cell_id
+        and message.output is not None
+    )
+    assert cleanup < output
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_startup_imports(tmp_path: pathlib.Path, installed: bool) -> None:
+    import importlib
+
+    from marimo._runtime.runtime import _startup_imports
+
+    notebook = tmp_path / "project"
+    notebook.mkdir()
+    package = notebook / "comm"
+    package.mkdir()
+    (package / "__init__.py").write_text("local = True")
+    (notebook / "getpass.py").write_text("local = True")
+    (tmp_path / "getpass.py").write_text("local = False")
+    if installed:
+        (tmp_path / "comm.py").write_text("local = False")
+
+    with (
+        patch.dict(sys.modules),
+        patch.object(sys, "path", [str(notebook), str(tmp_path)]),
+    ):
+        sys.modules.pop("comm", None)
+        sys.modules.pop("getpass", None)
+        with _startup_imports(str(notebook / "app.py")):
+            assert not importlib.import_module("getpass").local
+            if installed:
+                assert not importlib.import_module("comm").local
+            else:
+                with pytest.raises(ModuleNotFoundError):
+                    importlib.import_module("comm")
+
+        sys.modules.pop("comm", None)
+        assert importlib.import_module("comm").local
+
+
+def test_kernel_startup_imports(tmp_path: pathlib.Path) -> None:
+    for name in ("getpass", "webbrowser"):
+        (tmp_path / f"{name}.py").write_text("local = True")
+    (tmp_path / "local_helper.py").write_text("value = 42")
+    with patch.dict(sys.modules), patch.object(sys, "path", sys.path.copy()):
+        sys.modules.pop("getpass", None)
+        sys.modules.pop("webbrowser", None)
+        with mocked_kernel_session(
+            app_metadata=default_app_metadata(
+                filename=str(tmp_path / "app.py")
+            ),
+        ):
+            for name in ("getpass", "webbrowser"):
+                assert not hasattr(sys.modules[name], "local")
+            assert __import__("local_helper").value == 42

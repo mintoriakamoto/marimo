@@ -78,6 +78,14 @@ describe("host protocol fixtures", () => {
 });
 
 describe("host protocol bindings", () => {
+  it("keeps the shared removal decoder compatible with string IDs", () => {
+    const input: Protocol.RemovedMessage = { id: "" };
+    const removed = Protocol.RemovedMessage.parse(input);
+    expect(removed).toEqual(input);
+    expectTypeOf(removed).toEqualTypeOf<Protocol.RemovedMessageOutput>();
+    expectTypeOf(removed.id).toEqualTypeOf<string>();
+  });
+
   it("brands parsed cell IDs and accepts string IDs in requests", () => {
     const cell = Protocol.Cell.parse(readFixture("cell.json"));
     expectTypeOf<"CellId">().not.toExtend<keyof typeof Protocol>();
@@ -90,6 +98,18 @@ describe("host protocol bindings", () => {
     >().toEqualTypeOf<Protocol.CellId>();
     expectTypeOf<string>().not.toExtend<Protocol.CellId>();
     expectTypeOf<Protocol.RequestedCell["id"]>().toEqualTypeOf<string>();
+  });
+
+  it("decodes breakpoint keys as cell IDs", () => {
+    const set = Protocol.Breakpoints.parse({
+      cells: { a: [1, 3] },
+    });
+    expectTypeOf<keyof typeof set.cells>().toEqualTypeOf<Protocol.CellId>();
+    expect(set.cells).toEqual({ a: [1, 3] });
+    expect(
+      Protocol.ReplaceBreakpointsRequest.safeParse({ cells: { a: [0] } })
+        .success,
+    ).toBe(false);
   });
 
   it("decodes the same run ID on records and removal events", () => {

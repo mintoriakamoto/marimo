@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import io
 import json
 import math
@@ -30,6 +31,8 @@ from marimo._plugins.ui._impl.tables.table_manager import (
 
 LOGGER = _loggers.marimo_logger()
 
+_DURATION_FORMAT = "polars"
+
 
 def _sanitize_map_json(value: object) -> object:
     if isinstance(value, float) and not math.isfinite(value):
@@ -50,7 +53,12 @@ class PolarsTableManagerFactory(TableManagerFactory):
     @functools.lru_cache(maxsize=1)
     def create() -> type[TableManager[Any]]:
         import polars as pl
+        import polars.selectors as cs
 
+        supports_decimal_comma = (
+            "decimal_comma"
+            in inspect.signature(pl.DataFrame.write_csv).parameters
+        )
         map_dtype = getattr(pl, "Map", None)
 
         def contains_map(
@@ -164,13 +172,29 @@ class PolarsTableManagerFactory(TableManagerFactory):
                 self,
                 format_mapping: FormatMapping | None = None,
                 separator: str | None = None,
+                decimal_comma: bool = False,
             ) -> str:
                 resolved_separator = (
                     separator if separator is not None else ","
                 )
                 _data = self.apply_formatting(format_mapping).collect()
+
+                def write_csv(frame: pl.DataFrame) -> str:
+                    if supports_decimal_comma:
+                        return frame.write_csv(
+                            separator=resolved_separator,
+                            decimal_comma=decimal_comma,
+                        )
+                    if decimal_comma:
+                        frame = frame.with_columns(
+                            cs.float()
+                            .cast(pl.String)
+                            .str.replace(".", ",", literal=True)
+                        )
+                    return frame.write_csv(separator=resolved_separator)
+
                 try:
-                    return _data.write_csv(separator=resolved_separator)
+                    return write_csv(_data)
                 except pl.exceptions.ComputeError:
                     # Likely CSV format does not support nested data or objects
                     # Try to convert columns to json or strings
@@ -203,7 +227,7 @@ class PolarsTableManagerFactory(TableManagerFactory):
                             result = self._convert_time_to_string(
                                 result, column
                             )
-                    return result.write_csv(separator=resolved_separator)
+                    return write_csv(result)
 
             def _nested_to_json(self, column: pl.Series) -> pl.Series:
                 # Entry arrays preserve non-string and repeated keys.
@@ -340,7 +364,7 @@ class PolarsTableManagerFactory(TableManagerFactory):
             ) -> pl.DataFrame:
                 # Converts to human readable format
                 return result.with_columns(
-                    column.dt.to_string(format="polars")
+                    column.dt.to_string(format=_DURATION_FORMAT)
                 )
 
             def _cast_object_to_string(
@@ -395,24 +419,23 @@ class PolarsTableManagerFactory(TableManagerFactory):
 
                 expressions: list[pl.Expr] = []
                 for column, dtype in self.schema.items():
-                    if dtype == pl.String:
-                        expressions.append(
-                            pl.col(column).str.contains(pattern)
-                        )
-                    elif dtype == pl.List(pl.Utf8):
-                        expressions.append(
-                            pl.col(column).list.contains(query.lower())
-                        )
+                    expr = pl.col(column)
+                    if dtype == pl.List(pl.Utf8):
+                        expressions.append(expr.list.contains(query.lower()))
+                        continue
+
+                    if isinstance(dtype, pl.Duration):
+                        expr = expr.dt.to_string(format=_DURATION_FORMAT)
                     elif (
                         dtype.is_numeric()
                         or dtype.is_temporal()
                         or dtype == pl.Boolean
                     ):
-                        expressions.append(
-                            pl.col(column)
-                            .cast(pl.String)
-                            .str.contains(pattern)
-                        )
+                        expr = expr.cast(pl.String)
+                    elif dtype != pl.String:
+                        continue
+
+                    expressions.append(expr.str.contains(pattern))
 
                 if not expressions:
                     return self

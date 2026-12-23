@@ -107,8 +107,21 @@ vi.mock("@/core/wasm/store", () => ({
 // Import after all mocks are set up
 import { store } from "@/core/state/jotai";
 import { initialModeAtom } from "@/core/mode";
-import type { NotebookReplica } from "@/core/notebook/replica";
+import {
+  createNotebookReplica,
+  createReplicaFrame,
+  type NotebookReplica,
+} from "@/core/notebook/replica";
+import {
+  configurationRecord,
+  seedConfiguration,
+} from "@/__mocks__/configuration";
+import { MockExecutions } from "@/__mocks__/executions";
+import { mockAnimationFrames } from "@/__mocks__/animation-frames";
+import { fixtureMessages } from "@/core/notebook/replica/__tests__/fixtures";
+import { notebookIsRunningAtom } from "@/core/executions";
 import { activeNotebookReplicaAtom } from "@/core/session/active-notebook";
+import * as document from "@/core/cells/document";
 import { fallbackFileStore, notebookFileStore } from "../store";
 import { getWasmWorkerName, PyodideBridge } from "../bridge";
 
@@ -123,6 +136,7 @@ describe("PyodideBridge.readCode", () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     store.set(initialModeAtom, undefined);
   });
 
@@ -153,21 +167,73 @@ describe("PyodideBridge.readCode", () => {
     expect(result).toEqual({ contents: "" });
   });
 
-  it("does not call notebookFileStore in edit mode", async () => {
+  it("reads current source after pending edits reach the host in edit mode", async () => {
     store.set(initialModeAtom, "edit");
-    // getSaveWorker in edit mode creates a real worker (mocked); readNotebook
-    // goes to the RPC proxy, not notebookFileStore.
-    rpcListeners.initialized();
+    const flushed = new Deferred<void>();
+    vi.spyOn(document, "flushDocument").mockReturnValue(flushed.promise);
+    const source = { contents: "# current unsaved notebook" };
+    mockBridge.mockResolvedValue(source);
+    mockReadNotebook.mockResolvedValue("");
 
-    await PyodideBridge.INSTANCE.readCode();
+    const reading = PyodideBridge.INSTANCE.readCode();
 
-    expect(mockBootstrap).toHaveBeenCalledWith({
-      version: "0.0.0-test",
-      pyodideIndexUrl: undefined,
-      pyodideLockfileUrl: undefined,
-      pypiIndexUrl: undefined,
+    expect(document.flushDocument).toHaveBeenCalledOnce();
+    expect(mockBridge).not.toHaveBeenCalled();
+    flushed.resolve();
+
+    expect(await reading).toEqual(source);
+    expect(mockBridge).toHaveBeenCalledWith({
+      functionName: "read_code",
+      payload: undefined,
     });
+    expect(mockReadNotebook).not.toHaveBeenCalled();
+    expect(mockWriteNotebook).not.toHaveBeenCalled();
     expect(mockNotebookReadFile).not.toHaveBeenCalled();
+  });
+});
+
+describe("PyodideBridge.sendFileDetails", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("flushes pending edits before requesting file contents", async () => {
+    const flushed = new Deferred<void>();
+    vi.spyOn(document, "flushDocument").mockReturnValue(flushed.promise);
+    const request = { path: "/marimo/notebook.py", maxBytes: 1024 };
+    const details = { contents: "# current unsaved notebook" };
+    mockBridge.mockResolvedValue(details);
+
+    const reading = PyodideBridge.INSTANCE.sendFileDetails(request);
+
+    expect(document.flushDocument).toHaveBeenCalledOnce();
+    expect(mockBridge).not.toHaveBeenCalled();
+    flushed.resolve();
+
+    expect(await reading).toEqual(details);
+    expect(mockBridge).toHaveBeenCalledExactlyOnceWith({
+      functionName: "file_details",
+      payload: request,
+    });
+    expect(mockWriteNotebook).not.toHaveBeenCalled();
+    expect(notebookFileStore.saveFile).not.toHaveBeenCalled();
+    expect(fallbackFileStore.saveFile).not.toHaveBeenCalled();
+  });
+
+  it("does not read stale contents if flushing edits fails", async () => {
+    vi.spyOn(document, "flushDocument").mockRejectedValue(
+      new Error("Document sync failed"),
+    );
+
+    await expect(
+      PyodideBridge.INSTANCE.sendFileDetails({ path: "/marimo/notebook.py" }),
+    ).rejects.toThrow("Document sync failed");
+
+    expect(mockBridge).not.toHaveBeenCalled();
   });
 });
 
@@ -521,6 +587,102 @@ it("signals an interrupt once across pending, completed, and lost-reply retries"
   } finally {
     buffer[0] = 0;
     clock.mockRestore();
+    store.set(initialModeAtom, undefined);
+  }
+});
+
+it("cancels a received running event before the display frame catches up", async () => {
+  vi.clearAllMocks();
+  const advanceFrame = mockAnimationFrames();
+  store.set(initialModeAtom, "read");
+  rpcListeners.initialized();
+  mockNotebookSubscribe.mockResolvedValue(undefined);
+  mockNotebookUnsubscribe.mockResolvedValue(undefined);
+  const backend = await PyodideBridge.INSTANCE.createNotebookBackend();
+  const replica = createNotebookReplica(store);
+  store.set(activeNotebookReplicaAtom, replica);
+  const lifetime = new AbortController();
+  const frame = createReplicaFrame(store, replica, { signal: lifetime.signal });
+  const disconnect = replica.connect(backend, { onNotification: vi.fn() });
+  const buffer = workerState.interruptBuffer!;
+  buffer[0] = 0;
+  try {
+    await vi.waitFor(() =>
+      expect(mockNotebookSubscribe).toHaveBeenCalledOnce(),
+    );
+    const [{ id }] = mockNotebookSubscribe.mock.calls[0];
+    const receive = (event: unknown) =>
+      rpcListeners.notebookEvent({ id, event: JSON.stringify(event) });
+    fixtureMessages("notebook-events.sse").forEach(receive);
+    advanceFrame();
+    const before = store.get(frame.executionsAtom);
+    const run = {
+      id: "run-cancel-before-frame",
+      notebook_id: "n1",
+      runtime_id: "r1",
+      origin: { kind: "code", code: "pass" },
+      created_at: "2026-10-01T09:20:00Z",
+      state: { status: "running", started_at: "2026-10-01T09:20:11Z" },
+    };
+    receive({ event: "run", id: "1000", data: { run } });
+    receive({
+      event: "execution",
+      id: "1001",
+      data: { execution: { ...MockExecutions.running("c1"), run_id: run.id } },
+    });
+    expect(store.get(notebookIsRunningAtom)).toBe(true);
+    expect(store.get(frame.executionsAtom)).toBe(before);
+    expect(buffer[0]).toBe(0);
+    mockNotebookCall.mockImplementationOnce(async () => {
+      expect(buffer[0]).toBe(2);
+      return { status: 202, body: run };
+    });
+    expect((await backend.notebook("n1").cancel({ runId: run.id })).ok).toBe(
+      true,
+    );
+    expect(buffer[0]).toBe(2);
+    expect(store.get(frame.executionsAtom)).toBe(before);
+    advanceFrame();
+    expect(store.get(frame.executionsAtom)).toBe(
+      store.get(replica.executionsAtom),
+    );
+  } finally {
+    lifetime.abort();
+    disconnect();
+    buffer[0] = 0;
+    store.set(activeNotebookReplicaAtom, null);
+    store.set(initialModeAtom, undefined);
+  }
+});
+
+it("saves configuration through the WASM notebook command instead of the legacy RPC", async () => {
+  vi.clearAllMocks();
+  store.set(initialModeAtom, "edit");
+  rpcListeners.initialized();
+  const replica = seedConfiguration(store);
+  try {
+    const backend = await PyodideBridge.INSTANCE.createNotebookBackend();
+    store.set(replica.backendAtom, backend);
+    mockNotebookCall.mockResolvedValue({
+      status: 200,
+      body: configurationRecord(),
+    });
+    await PyodideBridge.INSTANCE.saveUserConfig([
+      { path: ["display", "theme"], value: "dark" },
+    ]);
+    expect(mockNotebookCall).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        operation: "notebook.extensions.configuration.set",
+        body: {
+          source_id: "user",
+          changes: [{ path: ["display", "theme"], value: "dark" }],
+        },
+      }),
+    );
+    expect(mockBridge).not.toHaveBeenCalled();
+    expect(store.get(replica.configurationAtom)).toEqual(configurationRecord());
+  } finally {
+    store.set(activeNotebookReplicaAtom, null);
     store.set(initialModeAtom, undefined);
   }
 });

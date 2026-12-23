@@ -10,12 +10,16 @@
  */
 
 export {
+  anyCellShowsRestoredOutputAtom,
   cellExecutionInputsAtom,
   cellFreshnessAtom,
+  frameCellExecutionInputsAtom,
+  frameCellFreshnessAtom,
   cellOutlineAtom,
   cellOutputAtom,
   cellOutputInputsAtom,
   cellOutputsAtom,
+  cellShowsRestoredOutputAtom,
   clearCellOutputs,
   notebookIsRunningAtom,
   notebookQueuedOrRunningCountAtom,
@@ -52,6 +56,7 @@ export {
   type CellOutcome,
   type CellRunStatus,
   cellExecutionView,
+  isWaitingForInput,
   onlyScratchRunning,
   runningCellIds,
   scratchStatus,

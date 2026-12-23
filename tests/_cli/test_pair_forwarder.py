@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
+import msgspec
 import pytest
 from click.testing import CliRunner
 
@@ -104,12 +105,24 @@ def attached(identity: str = "identity") -> SSEEvent:
     )
 
 
-def agent_message(value: object) -> SSEEvent:
+def custom_event(
+    event_type: str, value: object, cursor: str | None = None
+) -> SSEEvent:
     return SSEEvent(
         "custom",
         json.dumps(
-            {"custom": {"type": "marimo.pair.agent-message", "data": value}}
+            {
+                "custom": {"type": event_type, "data": value},
+                "time": "2026-10-13T20:00:00Z",
+            }
         ),
+        cursor,
+    )
+
+
+def agent_message(value: object) -> SSEEvent:
+    return custom_event(
+        "marimo.agents.message.v1", {"message": value, "to": None}
     )
 
 
@@ -223,22 +236,34 @@ def test_reconnect_wait_stops_when_harness_exits(
 
 
 @pytest.mark.parametrize(
-    "first",
+    ("first", "reason"),
     [
-        agent_message("too early"),
-        attached("wrong"),
-        PairError("Authentication failed."),
+        (
+            agent_message("too early"),
+            "The notebook stream did not confirm its attachment.",
+        ),
+        (
+            attached("wrong"),
+            "The notebook stream did not confirm its attachment.",
+        ),
+        (PairError("Authentication failed."), "Authentication failed."),
+        (
+            OSError("http://server/?access_token=private-token"),
+            "The agent message stream could not continue.",
+        ),
     ],
 )
 def test_startup_failure(
     config: ForwarderConfig,
     monkeypatch: pytest.MonkeyPatch,
     first: SSEEvent | Exception,
+    reason: str,
 ) -> None:
     install_stream(monkeypatch, [[first]])
     ready = Mock()
-    with pytest.raises(PairError):
+    with pytest.raises(PairError) as error:
         run_forwarder(config, RecordingInbox(), ready=ready)
+    assert str(error.value) == reason
     ready.assert_not_called()
 
 
@@ -281,6 +306,7 @@ def test_dead_harness_closes_reader(
         _cursor: str | None = None,
     ) -> None:
         incoming.put(attached())
+        incoming.put(SSEEvent("ready", "{}"))
         stopped.wait(timeout=2)
         closed.set()
 
@@ -339,6 +365,115 @@ def test_start_forwarder_accepts_platform_newlines(
 
     assert store.load(config.identity) == connection
     stop.assert_not_called()
+
+
+def test_start_forwarder_reports_the_child_reason(
+    config: ForwarderConfig,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = replace(
+        config,
+        identity=connection_identity(
+            config.notebook, config.target.kind, config.target.address
+        ),
+    )
+    process = Mock(
+        pid=os.getpid(),
+        stdin=io.BytesIO(),
+        stdout=io.BytesIO(
+            b"failed: The notebook stream did not confirm its attachment.\r\n"
+        ),
+    )
+    process.poll.return_value = None
+    monkeypatch.setattr(subprocess, "Popen", Mock(return_value=process))
+    stop = Mock()
+    monkeypatch.setattr(ProcessHandle, "stop", stop)
+    store = ConnectionStore(tmp_path / "connections-v1")
+
+    with pytest.raises(PairError) as error:
+        forwarder.start_forwarder(config, store)
+
+    log = tmp_path / f"forwarder-{config.identity}.log"
+    assert str(error.value) == (
+        f"The notebook stream did not confirm its attachment. Details: {log}"
+    )
+    assert store.load(config.identity) is None
+    stop.assert_called_once()
+
+
+def run_main(
+    config: ForwarderConfig,
+    store: ConnectionStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> str:
+    bootstrap = msgspec.json.encode(
+        forwarder._Bootstrap(config, str(store.root))
+    ).decode()
+    stdout = io.StringIO()
+    monkeypatch.setattr(sys, "stdin", io.StringIO(bootstrap))
+    monkeypatch.setattr(sys, "stdout", stdout)
+    handlers = list(forwarder._LOGGER.handlers)
+    level = forwarder._LOGGER.level
+    try:
+        forwarder.main()
+    finally:
+        for handler in forwarder._LOGGER.handlers:
+            if handler not in handlers:
+                forwarder._LOGGER.removeHandler(handler)
+                handler.close()
+        forwarder._LOGGER.setLevel(level)
+    return stdout.getvalue()
+
+
+def test_failed_ownership_check_is_logged(
+    config: ForwarderConfig,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = replace(
+        config,
+        identity=connection_identity(
+            config.notebook, config.target.kind, config.target.address
+        ),
+    )
+    store = ConnectionStore(tmp_path / "connections-v1")
+    store.root.mkdir()
+
+    output = run_main(config, store, monkeypatch)
+
+    reason = "The agent message forwarder does not own its connection."
+    assert output == f"failed: {reason}\n"
+    log = tmp_path / f"forwarder-{config.identity}.log"
+    assert log.read_text(encoding="utf-8") == f"{reason}\n"
+
+
+def test_unexpected_failure_logs_only_its_type(
+    config: ForwarderConfig,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    owner = ProcessHandle.capture(os.getpid())
+    connection = record(owner, conversation="thread")
+    config = replace(config, identity=connection.identity)
+    store = ConnectionStore(tmp_path / "connections-v1")
+    store.save(connection)
+    harness = Mock()
+    harness.open_inbox.side_effect = RuntimeError(
+        "http://server/?access_token=private-token"
+    )
+    monkeypatch.setattr(forwarder, "harness_for", lambda _kind: harness)
+
+    output = run_main(config, store, monkeypatch)
+
+    reason = (
+        "The agent message forwarder stopped after a malformed stream "
+        "or I/O error."
+    )
+    assert output == f"failed: {reason}\n"
+    log = tmp_path / f"forwarder-{config.identity}.log"
+    assert log.read_text(encoding="utf-8") == f"{reason} (RuntimeError)\n"
+    assert store.load(config.identity) is None
 
 
 @pytest.fixture
@@ -448,47 +583,33 @@ def test_reconnect_uses_processed_cursor_and_ignores_old_removal(
     config: ForwarderConfig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cursors: list[str | None] = []
+
+    def message_event(data: dict[str, object], cursor: str) -> SSEEvent:
+        return custom_event("marimo.agents.message.v1", data, cursor)
+
     scripts: list[list[SSEEvent | Exception | None]] = [
         [
             attached(),
             SSEEvent("ready", "{}", "10"),
-            SSEEvent(
-                "custom",
-                json.dumps(
-                    {
-                        "custom": {
-                            "type": "marimo.pair.agent-message",
-                            "data": "first",
-                        }
-                    }
-                ),
-                "11",
-            ),
+            message_event({"message": "first", "to": None}, "11"),
+            message_event({"message": "other agent", "to": "other"}, "12"),
+            message_event({"message": "missing recipient"}, "13"),
+            message_event({"message": "invalid recipient", "to": 1}, "14"),
+            message_event({"to": None}, "15"),
             OSError("drop"),
         ],
         [
             SSEEvent(
                 "attachment.removed",
                 json.dumps({"id": "att-one"}),
-                "12",
+                "16",
             ),
-            SSEEvent(
-                "custom",
-                json.dumps({"custom": {"type": "other", "data": "ignore"}}),
-                "13",
+            custom_event("other", "ignore", "17"),
+            message_event(
+                {"message": "replayed", "to": config.identity}, "18"
             ),
-            SSEEvent(
-                "custom",
-                json.dumps(
-                    {
-                        "custom": {
-                            "type": "marimo.pair.agent-message",
-                            "data": "replayed",
-                        }
-                    }
-                ),
-                "14",
-            ),
+            message_event({"message": "broadcast", "to": None}, "19"),
+            message_event({"message": "other replay", "to": "other"}, "20"),
             SSEEvent(
                 "attachment",
                 json.dumps(
@@ -499,13 +620,13 @@ def test_reconnect_uses_processed_cursor_and_ignores_old_removal(
                         }
                     }
                 ),
-                "15",
+                "21",
             ),
-            SSEEvent("ready", "{}", "15"),
+            SSEEvent("ready", "{}", "21"),
             SSEEvent(
                 "attachment.removed",
                 json.dumps({"id": "att-two"}),
-                "16",
+                "22",
             ),
         ],
     ]
@@ -525,10 +646,10 @@ def test_reconnect_uses_processed_cursor_and_ignores_old_removal(
     inbox = RecordingInbox()
     ready = Mock()
     run_forwarder(config, inbox, ready=ready)
-    assert cursors == [None, "11"]
-    assert [message.rsplit("\n", 1)[1] for message in inbox.messages] == [
-        "first",
-        "replayed",
+    assert cursors == [None, "15"]
+    assert [message.splitlines()[1::3] for message in inbox.messages] == [
+        ["first"],
+        ["replayed", "broadcast"],
     ]
     ready.assert_called_once()
 

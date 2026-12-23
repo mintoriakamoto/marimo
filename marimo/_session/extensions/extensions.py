@@ -29,6 +29,7 @@ from marimo._messaging.notification import (
 from marimo._messaging.serde import try_deserialize_kernel_notification_name
 from marimo._messaging.types import KernelMessage
 from marimo._runtime import commands
+from marimo._runtime.virtual_file.storage import FileRegistration
 from marimo._session.extensions.types import (
     EventAwareExtension,
     SessionExtension,
@@ -43,6 +44,7 @@ from marimo._session.types import (
     KernelState,
     QueueManager,
 )
+from marimo._session.virtual_files import SessionVirtualFiles
 from marimo._utils.distributor import (
     ConnectionDistributor,
     Distributor,
@@ -301,6 +303,16 @@ class NotificationListenerExtension(SessionExtension):
         applied_source: TransactionSource | None = None
 
         name = try_deserialize_kernel_notification_name(msg)
+        if name == FileRegistration.__struct_config__.tag:
+            try:
+                registration = msgspec.json.decode(msg, type=FileRegistration)
+            except msgspec.DecodeError:
+                LOGGER.warning("Ignoring invalid virtual file registration")
+                return
+            files = session.extensions.get(SessionVirtualFiles)
+            if files is not None:
+                files.apply(registration)
+            return
         if name == NotebookDocumentTransactionNotification.name:
             try:
                 decoded = msgspec.json.decode(
@@ -483,8 +495,16 @@ class SessionViewExtension(EventAwareExtension):
     def on_notification_sent(
         self, session: Session, notification: KernelMessage
     ) -> None:
-        """Retain a notification before consumers receive it."""
         session.session_view.add_raw_notification(notification)
+
+    def on_notification_decoded(
+        self,
+        session: Session,
+        raw: KernelMessage,
+        notification: NotificationMessage,
+    ) -> None:
+        del raw
+        session.session_view.add_notification(notification)
 
 
 class QueueExtension(EventAwareExtension):

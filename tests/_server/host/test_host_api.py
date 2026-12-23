@@ -22,8 +22,12 @@ from marimo._core.notebook import Notebook
 from marimo._core.protocol import ProjectMessage
 from marimo._core.run_log import RetentionPolicy
 from marimo._core.stream import RoutedEvent, event_name
-from marimo._messaging.notification import CompletedRunNotification
-from marimo._server.host import HOST_API_PATH, api as api_module
+from marimo._messaging.notification import FocusCellNotification
+from marimo._server.host import (
+    HOST_API_PATH,
+    api as api_module,
+    notebook_api,
+)
 from marimo._server.host.bridge import SessionBridge
 from marimo._server.host.context import HostContext
 from marimo._server.host.events import MarimoEvent, MarimoMessage
@@ -192,11 +196,20 @@ async def test_unknown_routes_are_problems(harness: Harness) -> None:
     assert response.headers["content-type"] == "application/problem+json"
 
 
-async def test_a_wrong_method_on_a_known_route_is_a_405_problem(
+@pytest.mark.parametrize("root_path", ["", "/mounted"])
+def test_a_wrong_method_on_a_known_route_is_a_405_problem(
     harness: Harness,
+    root_path: str,
 ) -> None:
-    response = await finished(harness.app, "GET", "/notebooks", headers=AUTH)
-    assert response.status == 405
+    with TestClient(
+        with_client_address(harness.app),
+        base_url=f"http://{AUTHORITY}",
+        root_path=root_path,
+    ) as client:
+        response = client.get(
+            f"{root_path}{HOST_API_PATH}/notebooks", headers=AUTH
+        )
+    assert response.status_code == 405
     assert response.headers["content-type"] == "application/problem+json"
     assert response.json()["type"].endswith(":method-not-allowed")
     assert "POST" in response.headers["allow"]
@@ -343,10 +356,8 @@ async def test_a_call_reads_only_its_own_parts(harness: Harness) -> None:
         harness.app,
         "DELETE",
         f"/notebooks/{nid}/runtime",
-        # A header cannot stand in for a path parameter, and a call without
-        # a body ignores the one it is sent.
+        # A header cannot stand in for a path parameter.
         headers={**key("stop"), "Notebook-Id": "missing", "Params": "{}"},
-        body=b"not json",
     )
     assert stopped.status == 202, stopped.body
     assert stopped.json()["notebook_id"] == nid
@@ -487,7 +498,12 @@ async def test_the_catalog_stream_sends_a_snapshot_then_changes(
         harness.app, "GET", "/events", headers=AUTH
     )
     await wait_for(response, until_ready)
-    assert response.names() == ["host", "project", "notebook", "ready"]
+    assert response.names() == [
+        "host",
+        "project",
+        "notebook",
+        "ready",
+    ]
     assert "id" not in response.records[0]
     cursor = response.records[-1]["id"]
 
@@ -579,6 +595,8 @@ async def test_a_notebook_stream_attaches_the_client(harness: Harness) -> None:
         "document",
         "analysis",
         "attachment",
+        "marimo.breakpoints",
+        "marimo.configuration",
         "ready",
     ]
     assert response.records[2]["data"]["document"]["order"] == [
@@ -639,6 +657,31 @@ async def test_attachment_headers_name_the_client(harness: Harness) -> None:
     assert attachment.identity == "k1"
     assert attachment.kind == "agent"
     assert attachment.name == "Codex"
+
+
+async def test_simultaneous_streams_start_with_their_own_attachment(
+    harness: Harness,
+) -> None:
+    path = f"/notebooks/{harness.notebook_id}/events"
+    streams = {
+        name: request(
+            harness.app,
+            "GET",
+            path,
+            headers={**IDENTIFIED, api_module.ATTACHMENT_NAME: name},
+            query="kinds=attachment",
+        )
+        for name in ("first", "second")
+    }
+    try:
+        for name, (response, _, _) in streams.items():
+            await wait_for(response, until_ready)
+            snapshot = response.records[: response.names().index("ready")]
+            assert snapshot[-1]["data"]["attachment"]["name"] == name
+    finally:
+        for _, _, disconnect in streams.values():
+            disconnect()
+        await asyncio.gather(*(task for _, task, _ in streams.values()))
 
 
 async def test_an_empty_attachment_name_is_null(harness: Harness) -> None:
@@ -1074,7 +1117,7 @@ async def test_noop_and_rejected_lifecycle_requests_release_their_listeners(
 async def test_run_filter_over_http(harness: Harness) -> None:
     nid = await harness.running()
     notebook = await harness.host.notebook(nid)
-    first = notebook.run("1", request_id="first", request=None)
+    first = notebook.run("1", request_id="first", request=None).unwrap()
     notebook.observe(
         be.Planned(
             first.id,
@@ -1085,7 +1128,7 @@ async def test_run_filter_over_http(harness: Harness) -> None:
         be.Completed(protocol.ExecutionId("e1"), protocol.SucceededOutcome())
     )
     notebook.observe(be.Done(first.id, "succeeded"))
-    notebook.run("2", request_id="second", request=None)
+    notebook.run("2", request_id="second", request=None).unwrap()
     response, task, disconnect = request(
         harness.app,
         "GET",
@@ -1127,7 +1170,7 @@ async def test_interrupting_an_unstarted_run_after_shutdown(
     run_id = accepted.json()["id"]
     notebook = await harness.host.notebook(nid)
     runtime_id = runtime_id_of(notebook)
-    notebook.stop()
+    notebook.stop().unwrap()
     notebook.observe(be.Exited(runtime_id))
 
     def snapshot_unavailable(*_args: object, **_kwargs: object) -> None:
@@ -1202,6 +1245,20 @@ async def test_execution_permissions_are_independent(
                 response.body
             )
             assert len(harness.backend().calls) == calls_before
+
+
+async def test_breakpoints_can_be_set_before_starting_a_runtime(
+    harness: Harness,
+) -> None:
+    response = await finished(
+        harness.app,
+        "PUT",
+        f"/extensions/marimo.breakpoints/notebooks/{harness.notebook_id}",
+        headers=key("set"),
+        body=b'{"cells":{"a":[3,1,3]}}',
+    )
+    assert response.status == 200
+    assert response.json() == {"cells": {"a": [1, 3]}}
 
 
 async def test_runtime_interrupt_over_http(harness: Harness) -> None:
@@ -1597,6 +1654,16 @@ async def test_create_update_and_delete_notebooks(harness: Harness) -> None:
     assert repeated.status == 204
     assert repeated.body == deleted.body == b""
 
+    invalid = await finished(
+        app,
+        "DELETE",
+        f"/notebooks/{record['id']}",
+        headers=key("d1"),
+        body=b'{"extra": true}',
+    )
+    assert invalid.status == 400
+    assert invalid.json()["type"].endswith(":invalid-request")
+
     await harness.running()
     busy = await finished(
         app, "DELETE", f"/notebooks/{harness.notebook_id}", headers=key("d2")
@@ -1621,7 +1688,7 @@ async def test_open_selects_the_notebook_outside_the_working_directory(
         opened.append(url)
         ready.set()
 
-    monkeypatch.setattr(api_module, "open_url_in_browser", open_browser)
+    monkeypatch.setattr(notebook_api, "open_url_in_browser", open_browser)
     response = await finished(
         harness.app,
         "POST",
@@ -1787,6 +1854,8 @@ async def test_the_notebook_stream_carries_cells_then_the_document(
         "cell",
         "document",
         "attachment",
+        "marimo.breakpoints",
+        "marimo.configuration",
         "ready",
     ]
     assert names.count("analysis") == 1
@@ -2228,7 +2297,7 @@ async def test_marimo_notifications_use_their_own_sse_kind(
     )
     try:
         await wait_for(response, until_ready)
-        payload = MarimoMessage(CompletedRunNotification(run_id="r1"))
+        payload = MarimoMessage(FocusCellNotification(cell_id="r1"))
         published = notebook.sink.append(
             RoutedEvent(MarimoEvent(payload), notebook_id=notebook.id)
         )
@@ -2239,10 +2308,8 @@ async def test_marimo_notifications_use_their_own_sse_kind(
                 "event": "marimo",
                 "data": {
                     "marimo": {
-                        "op": "completed-run",
-                        "run_id": "r1",
-                        "outcome": "succeeded",
-                        "error": None,
+                        "op": "focus-cell",
+                        "cell_id": "r1",
                     }
                 },
             }
@@ -2264,7 +2331,7 @@ def test_websocket_delivers_live_events(harness: Harness, query: str) -> None:
             harness.host.notebook, harness.notebook_id
         )
         client.portal.call(analyzed, notebook)
-        payload = MarimoMessage(CompletedRunNotification(run_id="r1"))
+        payload = MarimoMessage(FocusCellNotification(cell_id="r1"))
         event = RoutedEvent(
             MarimoEvent(payload), notebook_id=notebook.id, run_id="r1"
         )
@@ -2299,10 +2366,8 @@ def test_websocket_delivers_live_events(harness: Harness, query: str) -> None:
                 "event": "marimo",
                 "data": {
                     "marimo": {
-                        "op": "completed-run",
-                        "run_id": "r1",
-                        "outcome": "succeeded",
-                        "error": None,
+                        "op": "focus-cell",
+                        "cell_id": "r1",
                     }
                 },
             }
@@ -2453,7 +2518,7 @@ def test_editor_authentication_is_limited_to_notebook_events_and_operations(
             f"ws://{authority}{path}/events/ws{query}{separator}kinds=marimo"
         ) as websocket:
             socket_snapshot(websocket)
-            payload = MarimoMessage(CompletedRunNotification(run_id="r1"))
+            payload = MarimoMessage(FocusCellNotification(cell_id="r1"))
             published = client.portal.call(
                 notebook.sink.append,
                 RoutedEvent(MarimoEvent(payload), notebook_id=notebook.id),
@@ -2463,10 +2528,8 @@ def test_editor_authentication_is_limited_to_notebook_events_and_operations(
                 "event": "marimo",
                 "data": {
                     "marimo": {
-                        "op": "completed-run",
-                        "run_id": "r1",
-                        "outcome": "succeeded",
-                        "error": None,
+                        "op": "focus-cell",
+                        "cell_id": "r1",
                     }
                 },
             }
@@ -2756,3 +2819,84 @@ def test_legacy_execution_does_not_start_a_cataloged_notebook(
     }
     assert harness.backends == {}
     assert "set-cookie" not in response.headers
+
+
+async def test_configuration_extension_http_errors_and_notebook_context(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = harness.root / "user.toml"
+    path.write_text('[display]\ntheme = "light"\n')
+    view = (
+        await harness.bridge.extensions(harness.notebook_id)
+    )._configuration
+    assert view is not None
+    store = view.manager.user_config_mgr
+    monkeypatch.setattr(store, "get_config_path", lambda: str(path))
+    store.changed()
+    configuration_path = (
+        f"/extensions/marimo.configuration/notebooks/{harness.notebook_id}"
+    )
+    changes = {
+        "source_id": "user",
+        "changes": [{"path": ["display", "theme"], "value": "dark"}],
+    }
+    write = key("config-http")
+    response = await finished(
+        harness.app,
+        "PATCH",
+        configuration_path,
+        headers=write,
+        body=json.dumps(changes).encode(),
+    )
+    assert response.status == 200
+    assert response.json()["effective_config"]["display"]["theme"] == "dark"
+    retry = await finished(
+        harness.app,
+        "PATCH",
+        configuration_path,
+        headers=write,
+        body=json.dumps(changes).encode(),
+    )
+    assert retry.json() == response.json()
+    changes["changes"][0]["value"] = "invalid"
+    invalid = await finished(
+        harness.app,
+        "PATCH",
+        configuration_path,
+        headers=key("invalid-config"),
+        body=json.dumps(changes).encode(),
+    )
+    assert invalid.status == 400
+    assert invalid.headers["content-type"] == "application/problem+json"
+    assert invalid.json()["type"] == "urn:marimo:problem:invalid-request"
+    assert invalid.json()["detail"].startswith("display.theme: ")
+    assert path.read_text() == '[display]\ntheme = "dark"\n'
+    changes["changes"] = [{"path": ["display", "theme"], "unset": True}]
+    response = await finished(
+        harness.app,
+        "PATCH",
+        f"/extensions/marimo.configuration/notebooks/{harness.notebook_id}",
+        headers=key("notebook-config"),
+        body=json.dumps(changes).encode(),
+    )
+    assert response.status == 200
+    assert response.json()["source_values"]["user"] == {"display": {}}
+    assert (
+        await harness.host.notebook(harness.notebook_id)
+    ).live_runtime is None
+    removed = await finished(
+        harness.app,
+        "PATCH",
+        "/extensions/marimo.configuration/global",
+        headers=key("no-global"),
+        body=b"{}",
+    )
+    assert removed.status == 404
+    malformed = await finished(
+        harness.app,
+        "PATCH",
+        configuration_path,
+        headers=key("bad-config-body"),
+        body=b"{",
+    )
+    assert malformed.status == 400

@@ -137,30 +137,29 @@ def test_download_as_csv_honors_separator_option() -> None:
     assert text.splitlines()[0] == "a;b"
 
 
-def test_union_tolerates_string_type_aliases() -> None:
-    """Verify that Union[] handles string-valued type aliases (narwhals compat).
+@pytest.mark.parametrize("export_format", ["csv", "tsv"])
+def test_download_decimal_comma(export_format: str) -> None:
+    from marimo._plugins.ui._impl.tables.default_table import (
+        DefaultTableManager,
+    )
+    from marimo._plugins.ui._impl.utils.dataframe import (
+        DelimitedOptions,
+        DownloadOptions,
+        download_as,
+    )
+    from marimo._utils.data_uri import from_data_uri
 
-    In narwhals <2.9.0 (e.g. 2.6.0, shipped in Pyodide), types like
-    IntoDataFrame are plain strings at runtime:
-        IntoDataFrame: TypeAlias = "NativeDataFrame"
-
-    The X | Y syntax raises TypeError when one operand is a string, while
-    Union[X, Y] gracefully wraps it in a ForwardRef.  This test guards
-    against regressions if someone converts Union[] back to X | Y in the
-    affected module-level type aliases.
-
-    See: https://github.com/marimo-team/marimo/issues/9152
-    """
-    from typing import Any, ForwardRef, Union
-
-    fake_into_df = "NativeDataFrame"  # simulates narwhals 2.6.0
-
-    # Union[] works with string operands
-    result = Union[dict[Any, Any], fake_into_df]  # type: ignore[valid-type]
-    args = result.__args__
-    assert dict[Any, Any] in args
-    assert ForwardRef("NativeDataFrame") in args
-
-    # X | Y fails with string operands — this is the bug we're guarding against
-    with pytest.raises(TypeError, match="unsupported operand type"):
-        dict[Any, Any] | fake_into_df  # type: ignore[operator]
+    manager = DefaultTableManager({"amount": [3.14], "count": [2]})
+    url, _ = download_as(
+        manager,
+        export_format,
+        options=DownloadOptions(
+            delimited=DelimitedOptions(separator=";", decimal_comma=True)
+        ),
+    )
+    expected = (
+        "amount;count\n3,14;2\n"
+        if export_format == "csv"
+        else "amount\tcount\n3,14\t2\n"
+    )
+    assert from_data_uri(url)[1].decode() == expected

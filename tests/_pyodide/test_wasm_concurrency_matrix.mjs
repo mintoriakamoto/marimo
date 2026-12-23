@@ -20,7 +20,7 @@
  *   memory primitive.
  *
  * Usage:
- *   node --experimental-wasm-jspi tests/_pyodide/test_wasm_concurrency_matrix.mjs \
+ *   node tests/_pyodide/test_wasm_concurrency_matrix.mjs \
  *     "$(ls -t dist/marimo_base-*-py3-none-any.whl | head -n 1)"
  *
  */
@@ -246,7 +246,7 @@ async function loadDependencies(pyodide) {
   ]);
   await pyodide.runPythonAsync(`
 import micropip
-await micropip.install(["Markdown", "pymdown-extensions", "narwhals>=2.0.0"])
+await micropip.install(["Markdown", "pymdown-extensions", "narwhals>=2.29.0"])
 `);
 }
 

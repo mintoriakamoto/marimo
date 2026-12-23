@@ -38,6 +38,7 @@ from marimo._plugins.ui._impl.table import (
 from marimo._plugins.ui._impl.tables.default_table import DefaultTableManager
 from marimo._plugins.ui._impl.tables.selection import INDEX_COLUMN_NAME
 from marimo._plugins.ui._impl.tables.table_manager import TableCell
+from marimo._plugins.ui._impl.tables.utils import get_table_manager
 from marimo._plugins.ui._impl.utils.dataframe import TableData
 from marimo._runtime.functions import EmptyArgs
 from marimo._runtime.runtime import Kernel
@@ -349,7 +350,7 @@ def test_value_with_sorting_then_selection() -> None:
     ),
 )
 def test_value_with_sorting_then_selection_dfs(df: Any) -> None:
-    import narwhals as nw
+    import narwhals.stable.v2 as nw
 
     table = ui.table(df)
     table._search(
@@ -426,7 +427,7 @@ def test_value_with_search_then_selection() -> None:
     ),
 )
 def test_value_with_search_then_selection_dfs(df: Any) -> None:
-    import narwhals as nw
+    import narwhals.stable.v2 as nw
 
     table = ui.table(df)
     table._search(
@@ -475,7 +476,7 @@ def test_value_with_search_then_selection_dfs(df: Any) -> None:
     ),
 )
 def test_value_with_search_then_cell_selection_dfs(df: Any) -> None:
-    import narwhals as nw
+    import narwhals.stable.v2 as nw
 
     table = ui.table(df, selection="multi-cell")
     table._search(
@@ -1578,7 +1579,7 @@ def test_download_as(df: Any) -> None:
     """Test downloading table data as different formats with DataFrames."""
     import io
 
-    import narwhals as nw
+    import narwhals.stable.v2 as nw
 
     nw_df = nw.from_native(df)
     table = ui.table(df)
@@ -2073,6 +2074,46 @@ def test_get_size_bytes_rpc_returns_none_on_serialization_failure() -> None:
     assert resp.size_bytes is None
 
 
+@pytest.mark.parametrize("fmt", ["csv", "json"])
+def test_download_as_past_preview(fmt: Literal["csv", "json"]) -> None:
+    rows: list[dict[str, Any]] = [{"id": i} for i in range(1000)]
+    rows.append({"id": 1000, "note": "دبي Dubai", INDEX_COLUMN_NAME: 42})
+    table = ui.table(rows)
+
+    url = table._download_as(DownloadAsArgs(format=fmt)).url
+    data = from_data_uri(url)[1]
+    if fmt == "csv":
+        records = list(csv.DictReader(io.StringIO(data.decode())))
+        assert records[0] == {"id": "0", "note": ""}
+        assert records[-1] == {"id": "1000", "note": "دبي Dubai"}
+    else:
+        records = json.loads(data)
+        assert records[-1] == {"id": 1000, "note": "دبي Dubai"}
+    assert len(records) == len(rows)
+
+
+def test_download_as_json_pads_missing_preview_fields() -> None:
+    rows = [{"id": 0}, {"id": 1, "note": None}, {"id": 2, "note": "ok"}]
+    table = ui.table(rows)
+    url = table._download_as(DownloadAsArgs(format="json")).url
+    assert json.loads(from_data_uri(url)[1]) == [
+        {"id": 0, "note": None},
+        {"id": 1, "note": None},
+        {"id": 2, "note": "ok"},
+    ]
+
+
+def test_download_as_sparse_rows_after_search_and_selection() -> None:
+    rows: list[dict[str, Any]] = [{"id": i} for i in range(1000)]
+    rows.extend([{"note": "match one"}, {"note": "match two", "other": 1}])
+    table = ui.table(rows)
+    table._search(SearchTableArgs(query="match", page_size=10, page_number=0))
+    table._convert_value(["0"])
+
+    url = table._download_as(DownloadAsArgs(format="csv")).url
+    assert from_data_uri(url)[1].decode() == "note\nmatch one\n"
+
+
 def test_download_as_ignores_cell_selection() -> None:
     # Download should ignore selection when in cell selection modes
     data = {"a": [1, 2, 3]}
@@ -2137,6 +2178,22 @@ def test_download_as_json_request_options() -> None:
         ).url
     )[1].decode("utf-8")
     assert "こんにちは" in text
+
+
+@pytest.mark.requires("polars")
+@pytest.mark.parametrize(("index", "note"), [(100, None), (1000, "دبي Dubai")])
+def test_download_as_polars_parquet_sparse_rows(
+    monkeypatch: pytest.MonkeyPatch, index: int, note: str | None
+) -> None:
+    import polars as pl
+
+    monkeypatch.setattr(DependencyManager.pandas, "has", lambda: False)
+    rows: list[dict[str, Any]] = [{"id": i} for i in range(index)]
+    rows.append({"id": index, "note": note})
+    response = ui.table(rows)._download_as(DownloadAsArgs(format="parquet"))
+    assert response.error is None
+    result = pl.read_parquet(io.BytesIO(from_data_uri(response.url)[1]))
+    assert result["note"].to_list() == [None] * index + [note]
 
 
 def test_download_as_parquet_without_libs_reports_missing_packages(
@@ -2438,7 +2495,7 @@ def test_column_clamping_with_dataframes(df: Any):
 def test_selection_with_clamped_columns_and_filter(df: Any):
     """Regression test for #8029: selection returns wrong row when table
     has more columns than max_columns and is filtered."""
-    import narwhals as nw
+    import narwhals.stable.v2 as nw
 
     table = ui.table(df, max_columns=50)
 
@@ -3033,6 +3090,27 @@ def test_get_data_url_values() -> None:
     df = _convert_data_bytes_to_pandas_df(response.data_url, response.format)
     expected_df = pd.DataFrame({"value": [2]})
     assert_frame_equal(df, expected_df)
+
+
+@pytest.mark.requires("pyarrow")
+def test_pyarrow_chart_data_roundtrip() -> None:
+    import pyarrow as pa
+
+    data = pa.table(
+        {
+            "when": pa.array(
+                [0, None], type=pa.timestamp("us", tz="America/New_York")
+            ),
+            "count": pa.array([7, None], type=pa.int16()),
+        }
+    )
+    url, data_format = ui.table._to_chart_data_url(get_table_manager(data))
+
+    assert data_format == "arrow"
+    _, payload = from_data_uri(url)
+    assert payload.startswith(b"ARROW1")
+    restored = pa.ipc.open_file(payload).read_all()
+    assert restored.equals(data, check_metadata=True)
 
 
 def test_default_table_page_size():
@@ -4003,4 +4081,35 @@ def test_lazy_table_pagination_of_limited_plan(df: Any) -> None:
     assert (json.loads(response.data), response.has_next_page) == (
         [{"value": 2}, {"value": 1}],
         False,
+    )
+
+
+@pytest.mark.parametrize("export_format", ["csv", "tsv"])
+def test_download_as_decimal_comma(export_format: str) -> None:
+    table = ui.table({"amount": [3.14], "count": [2], "text": ["3.14"]})
+    response = table._download_as(
+        DownloadAsArgs(
+            format=export_format,
+            options=DownloadAsOptions(separator=";", decimal_comma=True),
+        )
+    )
+    expected = (
+        "amount;count;text\n3,14;2;3.14\n"
+        if export_format == "csv"
+        else "amount\tcount\ttext\n3,14\t2\t3.14\n"
+    )
+    assert from_data_uri(response.url)[1].decode() == expected
+
+
+def test_decimal_comma_request_defaults() -> None:
+    from marimo._plugins.ui._impl.utils.dataframe import (
+        DelimitedOptions,
+        DownloadOptions,
+    )
+
+    defaults = DownloadOptions(delimited=DelimitedOptions(decimal_comma=True))
+    assert DownloadAsOptions().resolve(defaults) == defaults
+    assert (
+        DownloadAsOptions(decimal_comma=False).resolve(defaults)
+        == DownloadOptions()
     )

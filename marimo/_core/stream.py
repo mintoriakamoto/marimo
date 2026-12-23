@@ -13,29 +13,35 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Collection, Iterator
 from contextlib import AbstractContextManager, contextmanager
-from copy import deepcopy
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from itertools import islice
+from typing import get_args
 
 import msgspec
 from msgspec import UNSET
 
-from marimo._core import protocol, protocol_events
+from marimo._core import protocol
 
 LOGGER = logging.getLogger(__name__)
 
+# Unwrap the generated Annotated types once, before routing any events.
+_CATALOG_EVENTS = get_args(protocol.CatalogStreamEvent)[0]
+_NOTEBOOK_EVENTS = get_args(protocol.NotebookStreamEvent)[0]
+PROTOCOL_KINDS = frozenset(get_args(get_args(protocol.ObjectKind)[0]))
+
 
 def snapshot_event(
-    body: protocol_events.SnapshotBody,
+    body: protocol.events.SnapshotBody,
     *,
     notebook_id: protocol.NotebookId | None = None,
     run_id: protocol.RunId | None = None,
     request_id: str | None = None,
 ) -> RoutedEvent:
-    """Copy current state into an event without an emission time or cursor."""
+    """Wrap current state in an event without an emission time or cursor."""
     return RoutedEvent(
-        protocol_events.record(
-            deepcopy(body),
+        protocol.events.record(
+            body,
             request_id=UNSET if request_id is None else request_id,
         ),
         notebook_id=notebook_id,
@@ -48,7 +54,7 @@ def utcnow() -> datetime:
 
 
 def removal(
-    record_type: type[protocol_events.RemovableBody],
+    record_type: type[protocol.events.RemovableBody],
     object_id: str,
     *,
     notebook_id: protocol.NotebookId | None = None,
@@ -57,7 +63,7 @@ def removal(
 ) -> RoutedEvent:
     """Return an event announcing an object's removal."""
     return RoutedEvent(
-        protocol_events.removed(
+        protocol.events.removed(
             record_type,
             object_id,
             request_id=UNSET if request_id is None else request_id,
@@ -78,7 +84,9 @@ class ExtensionEvent(msgspec.Struct, frozen=True, tag_field="event"):
     id: str | msgspec.UnsetType = UNSET
 
 
-def event_name(event: protocol.Event | ExtensionEvent) -> str:
+def event_name(
+    event: protocol.Event | ExtensionEvent | type[ExtensionEvent],
+) -> str:
     """Read the wire tag for transport framing and client type filters."""
     tag = event.__struct_config__.tag
     assert isinstance(tag, str)
@@ -105,27 +113,9 @@ class RoutedEvent:
         if isinstance(self.event, (protocol.ReadyEvent, protocol.ResetEvent)):
             return False
         if notebook_id is None:
-            return isinstance(
-                self.event,
-                (
-                    protocol.HostEvent,
-                    protocol.ProjectEvent,
-                    protocol.ProjectRemovedEvent,
-                    protocol.NotebookEvent,
-                    protocol.NotebookRemovedEvent,
-                    protocol.RuntimeEvent,
-                    protocol.RuntimeRemovedEvent,
-                    protocol.AttachmentEvent,
-                    protocol.AttachmentRemovedEvent,
-                ),
-            )
-        return self.notebook_id == notebook_id and not isinstance(
-            self.event,
-            (
-                protocol.HostEvent,
-                protocol.ProjectEvent,
-                protocol.ProjectRemovedEvent,
-            ),
+            return isinstance(self.event, _CATALOG_EVENTS)
+        return self.notebook_id == notebook_id and isinstance(
+            self.event, (_NOTEBOOK_EVENTS, ExtensionEvent)
         )
 
     def wanted(
@@ -136,8 +126,10 @@ class RoutedEvent:
             return True
         if kinds is not None:
             kind = event_name(self.event)
-            if isinstance(self.event, protocol_events.RemovalEvent):
-                kind = kind.removesuffix(".removed")
+            if kind not in PROTOCOL_KINDS and not isinstance(
+                self.event, ExtensionEvent
+            ):
+                kind = kind.rsplit(".", 1)[0]
             if kind not in kinds:
                 return False
         return run_id is None or self.run_id == run_id
@@ -155,11 +147,11 @@ class Sink(ABC):
 
     def append(self, event: RoutedEvent) -> RoutedEvent:
         """Record an event without requiring a public protocol type."""
-        return self._append(deepcopy(event))
+        return self._append(event)
 
     def publish(
         self,
-        body: protocol_events.Body,
+        body: protocol.events.Body,
         *,
         notebook_id: protocol.NotebookId | None = None,
         request_id: str | None = None,
@@ -168,8 +160,8 @@ class Sink(ABC):
         """Publish a new or updated object."""
         return self._append(
             RoutedEvent(
-                protocol_events.record(
-                    deepcopy(body),
+                protocol.events.record(
+                    body,
                     request_id=UNSET if request_id is None else request_id,
                     time=utcnow(),
                 ),
@@ -180,7 +172,7 @@ class Sink(ABC):
 
     def remove(
         self,
-        record_type: type[protocol_events.RemovableBody],
+        record_type: type[protocol.events.RemovableBody],
         object_id: str,
         *,
         notebook_id: protocol.NotebookId | None = None,
@@ -204,18 +196,14 @@ class Sink(ABC):
 
     @abstractmethod
     def _append(self, event: RoutedEvent) -> RoutedEvent:
-        """Record an owned event and return an isolated copy as recorded.
-
-        The event must already be isolated from the caller. Forward it to
-        another sink's `_append` without copying it again.
-        """
+        """Record an event and return it as recorded."""
 
 
 class Stream(Sink):
     """An ordered event log with bounded history and live subscriptions.
 
-    Callers serialize access on one thread. Published objects and returned
-    events are copied so readers cannot mutate the log or each other's data.
+    Callers serialize access on one thread. A record is not changed once it
+    is published.
     """
 
     def __init__(self, *, history: int = 1000) -> None:
@@ -260,21 +248,10 @@ class Stream(Sink):
         """Return events after `position`, or `None` for a stale or future one."""
         if position == self._last_id:
             return []
-        if position > self._last_id:
+        oldest_cursor = self._last_id - len(self._history)
+        if not oldest_cursor <= position <= self._last_id:
             return None
-        oldest = (
-            self._history[0].position if self._history else self._last_id + 1
-        )
-        assert oldest is not None
-        if position < oldest - 1:
-            return None
-        return deepcopy(
-            [
-                e
-                for e in self._history
-                if e.position is not None and e.position > position
-            ]
-        )
+        return list(islice(self._history, position - oldest_cursor, None))
 
     def subscribe(self, listener: Listener) -> Callable[[], None]:
         """Subscribe to future events and return an unsubscribe function.
@@ -317,7 +294,7 @@ class Stream(Sink):
         self._pending.append((stamped, tuple(self._listeners)))
         if not self._dispatching:
             self._drain()
-        return deepcopy(stamped)
+        return stamped
 
     def _drain(self) -> None:
         self._dispatching = True
@@ -326,7 +303,7 @@ class Stream(Sink):
                 pending, listeners = self._pending.popleft()
                 for listener in listeners:
                     try:
-                        listener(deepcopy(pending))
+                        listener(pending)
                     except Exception:
                         LOGGER.exception("Error delivering host event")
         finally:

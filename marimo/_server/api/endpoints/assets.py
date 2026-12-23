@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
 from urllib.parse import urlencode
@@ -16,21 +17,18 @@ from starlette.responses import (
     Response,
     StreamingResponse,
 )
-from starlette.staticfiles import StaticFiles
 
 from marimo import _loggers
 from marimo._config.manager import get_default_config_manager
 from marimo._config.reader import find_nearest_pyproject_toml
 from marimo._config.settings import GLOBAL_SETTINGS
 from marimo._output.utils import uri_decode_component, uri_encode_component
-from marimo._runtime.virtual_file import (
-    EMPTY_VIRTUAL_FILE,
-    read_virtual_file_chunked,
-)
+from marimo._runtime.virtual_file import EMPTY_VIRTUAL_FILE
 from marimo._server.api.auth import TOKEN_QUERY_PARAM
 from marimo._server.api.deps import AppState
 from marimo._server.files.path_validator import PathValidator
 from marimo._server.router import APIRouter
+from marimo._server.static_assets import static_assets
 from marimo._session.model import SessionMode
 from marimo._templates import (
     home_page_template,
@@ -109,13 +107,11 @@ if not follow_symlinks and _has_symlinks(assets_dir):
         "follow_symlink = true"
     )
 
+
 try:
     router.mount(
         "/assets",
-        app=StaticFiles(
-            directory=assets_dir,
-            follow_symlink=follow_symlinks,
-        ),
+        app=static_assets(assets_dir, follow_symlink=follow_symlinks),
         name="assets",
     )
 except RuntimeError:
@@ -394,9 +390,9 @@ async def index(request: Request) -> Response:
 
         # We have a file key, so we can render the app with the file
         LOGGER.debug(f"File key provided: {file_key}")
-        app_manager = app_state.session_manager.app_manager(file_key)
-        app_config = app_manager.app.config
-        absolute_filepath = app_manager.filename
+        manager = app_state.session_manager
+        app_config = manager.app_config(file_key)
+        absolute_filepath = manager.notebook_path(file_key)
 
         # Pre-compute notebook snapshot for faster initial render
         # Only in sandboxed edit mode where each notebook gets its own IPC
@@ -405,11 +401,11 @@ async def index(request: Request) -> Response:
         if (
             app_state.session_manager.sandbox
             and app_state.mode == SessionMode.EDIT
-            and app_manager.filename
+            and absolute_filepath
         ):
             from marimo._convert.converters import MarimoConvert
 
-            filepath = AsyncPath(app_manager.filename)
+            filepath = AsyncPath(absolute_filepath)
             if await filepath.exists():
                 try:
                     content = await filepath.read_text(encoding="utf-8")
@@ -419,7 +415,7 @@ async def index(request: Request) -> Response:
                 except Exception:
                     LOGGER.debug("Failed to pre-compute notebook snapshot")
 
-        filename = app_manager.filename
+        filename = absolute_filepath
         directory = app_state.session_manager.workspace.directory
         lsp_workspace = _resolve_lsp_workspace(filename, directory)
 
@@ -492,44 +488,25 @@ def _resolve_lsp_workspace(
 
 
 def _inject_service_worker(html: str, file_key: str) -> str:
-    # `file_key` is user-controlled, so emit it as a JSON string literal rather
-    # than interpolating it directly into the JS source. It stays URI-encoded
-    # so it round-trips through the `X-Notebook-Id` header and
-    # `uri_decode_component` on the server.
+    # JSON quoting prevents script injection from user-controlled file keys.
+    # URI encoding keeps the key safe for headers; serve_public_file decodes it.
     return inject_script(
         html,
-        # Register service worker with the notebook ID
-        # Potentially update the service worker and send the notebook ID again.
         f"""
             if ('serviceWorker' in navigator) {{
                 const notebookId = {json_script(uri_encode_component(file_key))};
-                function sendNotebookId(registration) {{
-                    if (registration.active) {{
-                        registration.active.postMessage({{ notebookId }});
-                        return;
+                navigator.serviceWorker.addEventListener('message', (event) => {{
+                    if (event.data?.type === 'marimo:get-notebook-id' && event.ports[0]) {{
+                        event.ports[0].postMessage({{ notebookId }});
                     }}
-                    const worker = registration.installing || registration.waiting;
-                    if (worker) {{
-                        worker.addEventListener('statechange', function() {{
-                            if (worker.state === 'activated') {{
-                                registration.active.postMessage({{ notebookId }});
-                            }}
-                        }});
-                    }}
-                }}
-                navigator.serviceWorker.register('./public-files-sw.js?v=2')
+                }});
+                navigator.serviceWorker.register('./public-files-sw.js?v=3')
                     .then(function(registration) {{
-                        sendNotebookId(registration);
+                        // Older active workers still require the ID at page load.
+                        registration.active?.postMessage({{ notebookId }});
                     }})
                     .catch(function(error) {{
                         console.error('Error registering service worker:', error);
-                    }});
-                navigator.serviceWorker.ready
-                    .then(function(registration) {{
-                        registration.update().then(function() {{ sendNotebookId(registration); }});
-                    }})
-                    .catch(function(error) {{
-                        console.error('Error updating service worker:', error);
                     }});
             }} else {{
                 console.warn(
@@ -585,7 +562,7 @@ def virtual_file(
     filename_and_length = request.path_params["filename_and_length"]
 
     LOGGER.debug("Getting virtual file: %s", filename_and_length)
-    if filename_and_length == EMPTY_VIRTUAL_FILE.filename:
+    if filename_and_length in (EMPTY_VIRTUAL_FILE.filename, "0-empty.txt"):
         return Response(content=b"", media_type="application/octet-stream")
     if "-" not in filename_and_length:
         raise HTTPException(
@@ -594,16 +571,20 @@ def virtual_file(
         )
 
     byte_length_str, filename = filename_and_length.split("-", 1)
-    if not byte_length_str.isdigit():
+    if not re.fullmatch(r"[0-9]{1,19}", byte_length_str):
         raise HTTPException(
             status_code=404,
             detail="Invalid byte length in virtual file request",
         )
+    state = AppState(request)
     total_size = int(byte_length_str)
+    record = state.session_manager.get_virtual_file(filename)
+    if record is None or record.size != total_size:
+        raise HTTPException(status_code=404, detail="File not found")
 
     mimetype = guess_mime_type(filename)
     headers = {
-        "Cache-Control": "max-age=86400",
+        "Cache-Control": "private, no-store",
         # Advertise range support so Safari (which requires it for media
         # playback) will load <audio>/<video> sources. See #9460.
         "Accept-Ranges": "bytes",
@@ -618,6 +599,9 @@ def virtual_file(
         headers.update(make_download_headers(download_filename))
 
     range_header = request.headers.get("range")
+    start = 0
+    length = total_size
+    status = 200
     if range_header is not None:
         parsed = _parse_range_header(range_header, total_size)
         if parsed is None:
@@ -627,32 +611,30 @@ def virtual_file(
             )
         start, end = parsed
         length = end - start + 1
-        chunks = read_virtual_file_chunked(filename, length, start=start)
-        partial_headers = {
-            **headers,
-            "Content-Range": f"bytes {start}-{end}/{total_size}",
-            "Content-Length": str(length),
-        }
-        return StreamingResponse(
-            content=chunks,
-            status_code=206,
-            media_type=mimetype,
-            headers=partial_headers,
+        status = 206
+        headers.update(
+            {
+                "Content-Range": f"bytes {start}-{end}/{total_size}",
+                "Content-Length": str(length),
+            }
         )
 
-    # Do NOT set Content-Length on full responses. StreamingResponse with an
-    # explicit Content-Length causes h11 LocalProtocolError ("Too little data
-    # for declared Content-Length") for large files. Omitting it lets h11 use
-    # chunked transfer encoding instead. See #8917.
-    chunks = read_virtual_file_chunked(filename, total_size)
+    # Open before sending response headers. Disposal can race registration
+    # delivery, and a missing buffer must still produce a normal 404.
+    try:
+        chunks = record.storage().read_chunked(filename, length, start=start)
+        first = next(chunks)
+    except (KeyError, StopIteration):
+        raise HTTPException(status_code=404, detail="File not found") from None
     return StreamingResponse(
-        content=chunks,
+        content=chain((first,), chunks),
+        status_code=status,
         media_type=mimetype,
         headers=headers,
     )
 
 
-_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$", re.IGNORECASE)
+_RANGE_RE = re.compile(r"^bytes=([0-9]{0,19})-([0-9]{0,19})$", re.IGNORECASE)
 
 
 def _parse_range_header(
@@ -688,32 +670,74 @@ def _parse_range_header(
 
 @router.get("/public-files-sw.js")
 async def public_files_service_worker(request: Request) -> Response:
-    """
-    Service worker that adds the notebook ID to the request headers.
-    """
+    """Serve a worker that adds notebook IDs to this app's public-file requests."""
     del request
     return Response(
         content="""
-        let notebookIdPromise = new Promise((resolve) => {
-            self.addEventListener('message', (event) => {
-                if (event.data.notebookId) {
-                    resolve(event.data.notebookId);
+        function requestNotebookId(client) {
+            return new Promise((resolve) => {
+                const channel = new MessageChannel();
+                const finish = (notebookId) => {
+                    clearTimeout(timeout);
+                    channel.port1.close();
+                    channel.port2.close();
+                    resolve(notebookId);
+                };
+                // Closed or unresponsive tabs must not block requests indefinitely.
+                const timeout = setTimeout(() => finish(null), 5000);
+                channel.port1.onmessage = (event) => {
+                    const notebookId = event.data?.notebookId;
+                    finish(typeof notebookId === 'string' ? notebookId : null);
+                };
+                channel.port1.onmessageerror = () => finish(null);
+                try {
+                    client.postMessage(
+                        { type: 'marimo:get-notebook-id' }, [channel.port2]
+                    );
+                } catch {
+                    finish(null);
                 }
             });
-        });
+        }
+
+        function isTopLevelWindow(client) {
+            return client.type === 'window' && client.frameType !== 'nested';
+        }
+
+        async function resolveNotebookId(clientId) {
+            // The requesting tab owns the ID across worker restarts.
+            const client = clientId && await self.clients.get(clientId);
+            if (client && isTopLevelWindow(client)) {
+                return requestNotebookId(client);
+            }
+
+            // Frames, workers, and navigations have no responder of their own.
+            // matchAll lists windows by most recent focus.
+            const windows = await self.clients.matchAll({ type: 'window' });
+            for (const tab of windows.filter(isTopLevelWindow)) {
+                const notebookId = await requestNotebookId(tab);
+                if (notebookId) return notebookId;
+            }
+            return null;
+        }
 
         self.addEventListener('fetch', function(event) {
-            if (event.request.url.includes('/public/')) {
-                event.respondWith(
-                    notebookIdPromise.then(notebookId => {
-                        return fetch(event.request.url, {
-                            headers: {
-                                'X-Notebook-Id': notebookId
-                            }
-                        });
-                    })
-                );
-            }
+            const url = new URL(event.request.url);
+            const publicUrl = new URL('public/', self.registration.scope);
+            if (url.origin !== publicUrl.origin ||
+                !url.pathname.startsWith(publicUrl.pathname)) return;
+
+            event.respondWith((async () => {
+                const notebookId = await resolveNotebookId(event.clientId);
+                if (!notebookId) return fetch(event.request);
+                const headers = new Headers(event.request.headers);
+                headers.set('X-Notebook-Id', notebookId);
+                return fetch(new Request(event.request, {
+                    headers,
+                    // Image requests use no-cors, which strips custom headers.
+                    mode: 'same-origin',
+                }));
+            })());
         });
         """,
         media_type="application/javascript",
@@ -731,9 +755,9 @@ async def serve_public_file(request: Request) -> Response:
     if notebook_id:
         # Decode notebook ID
         notebook_id = uri_decode_component(notebook_id)
-        app_manager = app_state.session_manager.app_manager(notebook_id)
-        if app_manager.filename:
-            notebook_dir = Path(app_manager.filename).parent
+        notebook_path = app_state.session_manager.notebook_path(notebook_id)
+        if notebook_path:
+            notebook_dir = Path(notebook_path).parent
         else:
             notebook_dir = Path.cwd()
         public_dir = notebook_dir / "public"

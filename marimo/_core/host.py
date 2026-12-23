@@ -5,13 +5,13 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import Awaitable, Callable, Mapping
-from copy import deepcopy
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from time import monotonic
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from marimo._core import protocol, protocol_events
+from marimo._core import protocol
 from marimo._core.errors import NotFound
 from marimo._core.notebook import Notebook
 from marimo._core.run_log import RetentionPolicy, RunLog
@@ -24,10 +24,10 @@ from marimo._core.stream import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterator, Sequence
+    from collections.abc import Collection, Mapping, Sequence
     from contextlib import AbstractContextManager
 
-    from marimo._core.protocol_events import Body
+    from marimo._core.protocol.events import Body
 
 
 NotebookInitializer = Callable[
@@ -69,25 +69,9 @@ class _NotebookSink(Sink):
         return recorded
 
 
-class _NotebookRecords(Mapping[str, protocol.Notebook]):
-    """Catalog records copied on read."""
-
-    def __init__(self, records: Mapping[str, protocol.Notebook]) -> None:
-        self._records = records
-
-    def __getitem__(self, key: str) -> protocol.Notebook:
-        return deepcopy(self._records[key])
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._records)
-
-    def __len__(self) -> int:
-        return len(self._records)
-
-
 def _identity(event: RoutedEvent) -> tuple[type[Body], str]:
-    assert isinstance(event.event, protocol_events.RecordEvent)
-    body = protocol_events.body(event.event)
+    assert isinstance(event.event, protocol.events.RecordEvent)
+    body = event.event.record
     assert not isinstance(body, (protocol.Host, protocol.Custom))
     if isinstance(body, (protocol.Document, protocol.Analysis)):
         return type(body), body.notebook_id
@@ -117,7 +101,7 @@ class Host:
     @property
     def notebooks(self) -> Mapping[str, protocol.Notebook]:
         """Catalog metadata, independent of each notebook's execution state."""
-        return _NotebookRecords(self._records)
+        return MappingProxyType(self._records)
 
     @property
     def operations(self) -> list[str]:
@@ -129,7 +113,7 @@ class Host:
         """Store a project and publish an event if it changed."""
         if self._projects.get(project.id) == project:
             return
-        self._projects[project.id] = deepcopy(project)
+        self._projects[project.id] = project
         self._stream.publish(project, request_id=request_id)
 
     def add_notebook(
@@ -146,7 +130,7 @@ class Host:
             raise ValueError(
                 f"project {record.project_id} is not in the catalog"
             )
-        self._records[record.id] = deepcopy(record)
+        self._records[record.id] = record
         self._entries[record.id] = _NotebookEntry(
             initialize, RunLog(lambda: self.clock())
         )
@@ -166,7 +150,7 @@ class Host:
             )
         if self._records[record.id] == record:
             return
-        self._records[record.id] = deepcopy(record)
+        self._records[record.id] = record
         self._stream.publish(
             record, notebook_id=record.id, request_id=request_id
         )
@@ -230,9 +214,7 @@ class Host:
     ) -> Notebook:
         try:
             sink = _NotebookSink(self._stream, entry.log)
-            result = entry.initialize(
-                deepcopy(self._records[notebook_id]), sink
-            )
+            result = entry.initialize(self._records[notebook_id], sink)
             notebook = await result if inspect.isawaitable(result) else result
             if self._entries.get(notebook_id) is not entry:
                 raise NotFound(f"no notebook {notebook_id}")

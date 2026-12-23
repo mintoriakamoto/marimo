@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, Optional, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Optional, cast
 
 from marimo import _loggers
 from marimo._data.get_datasets import _db_type_to_data_type, get_table_columns
@@ -36,6 +36,36 @@ if TYPE_CHECKING:
 INTERNAL_DUCKDB_ENGINE = cast(VariableName, "__marimo_duckdb")
 
 
+class AttachedCatalog(NamedTuple):
+    name: str
+    oid: int
+    internal: bool
+
+
+def get_attached_duckdb_catalogs() -> list[AttachedCatalog]:
+    """Fetch the catalogs attached to the default DuckDB connection.
+
+    Queries through a cursor so the default connection's pending result is
+    preserved.
+    """
+    import duckdb
+
+    default = duckdb.default_connection
+    connection = default() if callable(default) else default
+    try:
+        with connection.cursor() as cursor:
+            rows = cursor.sql(
+                "SELECT database_name, database_oid, internal "
+                "FROM duckdb_databases()"
+            ).fetchall()
+        return [
+            AttachedCatalog(name.lower(), oid, internal)
+            for name, oid, internal in rows
+        ]
+    except Exception:
+        return []
+
+
 @dataclass(frozen=True)
 class _CatalogSchema:
     """DuckDB schema metadata with an OID and ordered path within a database."""
@@ -43,6 +73,17 @@ class _CatalogSchema:
     database: str
     oid: int
     path: tuple[str, ...]
+
+
+def _unique_columns(
+    relation: duckdb.DuckDBPyRelation,
+) -> duckdb.DuckDBPyRelation:
+    columns = relation.columns
+    if len(columns) == len(set(columns)):
+        return relation
+    # Polars rejects duplicate column names, which can arise from SELECT * joins.
+    # Projecting the relation lets DuckDB disambiguate them (id, id_1, ...).
+    return relation.project("*")
 
 
 class DuckDBEngine(SQLConnection[Optional["duckdb.DuckDBPyConnection"]]):
@@ -106,7 +147,7 @@ class DuckDBEngine(SQLConnection[Optional["duckdb.DuckDBPyConnection"]]):
 
             # Use the Arrow PyCapsule interface (pl.DataFrame(relation))
             # instead of relation.pl() so that pyarrow is not required.
-            return pl.DataFrame(relation)
+            return pl.DataFrame(_unique_columns(relation))
 
         def to_lazy_polars() -> pl.LazyFrame:
             # `lazy=True` requires DuckDB >= 1.4 and pyarrow. Fall back to the
@@ -116,7 +157,9 @@ class DuckDBEngine(SQLConnection[Optional["duckdb.DuckDBPyConnection"]]):
             import polars as pl
 
             try:
-                result: object = relation.pl(batch_size=100_000, lazy=True)
+                result: object = _unique_columns(relation).pl(
+                    batch_size=100_000, lazy=True
+                )
             except (TypeError, ImportError, ModuleNotFoundError):
                 return to_polars().lazy()
             if isinstance(result, pl.LazyFrame):

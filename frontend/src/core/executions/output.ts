@@ -13,7 +13,13 @@ import type * as Protocol from "@marimo-team/client/protocol";
 import type { CellId } from "@/core/cells/ids";
 import type { MarimoError, OutputMessage } from "@/core/kernel/messages";
 import type { Executions, Result, Results } from "@/core/notebook/replica";
-import { completedAt, shown, startedAt } from "@/core/notebook/replica";
+import {
+  completedAt,
+  shown,
+  sourceForCell,
+  startedAt,
+} from "@/core/notebook/replica";
+import { cancellationLabel } from "./select";
 
 /** A host error shown as its message and the cells involved. */
 export interface HostDiagnostic {
@@ -27,7 +33,12 @@ export interface HostDiagnostic {
 }
 
 /** An error the output area renders: a kernel shape or a host diagnostic. */
-export type CellError = MarimoError | HostDiagnostic;
+export type CellError =
+  | Exclude<MarimoError, { type: "interruption" }>
+  | (Extract<MarimoError, { type: "interruption" }> & {
+      label?: ReturnType<typeof cancellationLabel>;
+    })
+  | HostDiagnostic;
 
 /** An output message whose error data may carry host diagnostics. */
 export type CellOutput = Omit<OutputMessage, "data"> & {
@@ -48,8 +59,6 @@ export interface CellOutputInputs {
   /** The confirmed document's cells, for the source an execution ran. */
   readonly cells: ReadonlyMap<Protocol.CellId, Protocol.Cell>;
 }
-
-const NO_CELLS: ReadonlyMap<Protocol.CellId, Protocol.Cell> = new Map();
 
 const ERROR_MIMETYPE = "application/vnd.marimo+error";
 
@@ -172,35 +181,29 @@ function skippedOutput(
   ]);
 }
 
-/**
- * The source an execution ran, while the confirmed cell still has it.
- *
- * Fingerprints are opaque, so the editor cannot take one of its draft. The
- * confirmed cell's fingerprint names the source the host holds, which is
- * the execution's own until an edit is confirmed.
- */
 export function executionSource(
   record: Protocol.ExecutionOutput,
-  cells: ReadonlyMap<Protocol.CellId, Protocol.Cell> = NO_CELLS,
+  cells?: ReadonlyMap<Protocol.CellId, Protocol.Cell>,
 ): string | undefined {
-  const cell = record.cell_id === null ? undefined : cells.get(record.cell_id);
-  return cell !== undefined &&
-    cell.code !== null &&
-    cell.code_fingerprint === record.code_fingerprint
-    ? cell.code
-    : undefined;
+  return sourceForCell(
+    record,
+    record.cell_id === null ? undefined : cells?.get(record.cell_id),
+  );
 }
 
 /**
- * What a result shows, or null for an empty output, with the source it ran
- * when `cells` still holds it.
+ * What a result shows, with its matching source, unless it is empty or cleared.
  */
 export function resultOutput(
-  result: Result,
-  cells: ReadonlyMap<Protocol.CellId, Protocol.Cell> = NO_CELLS,
+  result: Result | null,
+  cell?: Protocol.Cell,
+  cleared?: ClearedOutput,
 ): CellOutput | null {
+  if (result === null || stillCleared(cleared, result)) {
+    return null;
+  }
   const output = resultDisplay(result);
-  const code = executionSource(result.record, cells);
+  const code = sourceForCell(result.record, cell);
   return output === null || code === undefined ? output : { ...output, code };
 }
 
@@ -216,7 +219,9 @@ function resultDisplay(result: Result): CellOutput | null {
     case "failed":
       return errorOutput(record, [cellError(showing.error)]);
     case "cancelled":
-      return errorOutput(record, [{ type: "interruption" }]);
+      return errorOutput(record, [
+        { type: "interruption", label: cancellationLabel(record) },
+      ]);
     case "skipped":
       return skippedOutput(record, showing);
   }
@@ -240,6 +245,13 @@ export function shownExecution(
     latestId === undefined
       ? undefined
       : inputs.executions.executions.get(latestId);
+  return shownCellExecution(latest, inputs.results.get(id) ?? null);
+}
+
+export function shownCellExecution(
+  latest: Result | undefined,
+  result: Result | null,
+): Result | null {
   if (
     latest !== undefined &&
     shown(latest) !== null &&
@@ -247,7 +259,6 @@ export function shownExecution(
   ) {
     return latest;
   }
-  const result = inputs.results.get(id) ?? null;
   if (
     latest?.record.state.status === "running" &&
     result !== null &&
@@ -279,11 +290,11 @@ export function cellOutputView(
   inputs: CellOutputInputs,
   id: Protocol.CellId,
 ): CellOutput | null {
-  const showing = shownExecution(inputs, id);
-  if (showing === null || stillCleared(inputs.cleared.get(id), showing)) {
-    return null;
-  }
-  return resultOutput(showing, inputs.cells);
+  return resultOutput(
+    shownExecution(inputs, id),
+    inputs.cells.get(id),
+    inputs.cleared.get(id),
+  );
 }
 
 /**
@@ -312,7 +323,9 @@ export function cellOutputsView(
 /**
  * The latest scratch display, retained until a newer execution shows one.
  */
-export function scratchOutputView(executions: Executions): CellOutput | null {
+export function scratchOutputView(
+  executions: Pick<Executions, "scratch" | "scratchFailure">,
+): CellOutput | null {
   const failure = executions.scratchFailure;
   // A run that failed before the kernel saw its code has no execution to
   // show, so its own reason stands in for the result.
@@ -327,5 +340,5 @@ export function scratchOutputView(executions: Executions): CellOutput | null {
       timestamp: seconds(failure.completedAt),
     };
   }
-  return executions.scratch === null ? null : resultOutput(executions.scratch);
+  return resultOutput(executions.scratch);
 }
